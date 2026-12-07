@@ -424,6 +424,8 @@ case_native_modules() {
     for fn in native_strip_macos native_stub_mac_permissions \
               native_swap_screenshots native_install_mariozechner_clipboard \
               native_install_vscode_ripgrep native_install_cua_driver \
+              native_install_napi_keyring native_install_esbuild_linux \
+              native_warn_missing_linux_platform_pkgs \
               native_install_better_sqlite3 \
               native_install_node_pty_linux native_build_session_transfer_client; do
       [ "$(type -t "$fn")" = function ] || { echo "missing function: $fn" >&2; exit 1; }
@@ -463,6 +465,156 @@ case_native_modules() {
 }
 run_case "7 native modules expose the expected API + strip/stub" \
   case_native_modules
+
+# ----------------------------------------------------------------------------
+# Group 7b: @napi-rs/keyring + esbuild Linux platform packages (fully offline).
+# Every npm call is a stub on PATH; MMX_TEST_NPM_MODE selects its behaviour and
+# MMX_TEST_NPM_MARK records that it was invoked at all.
+# ----------------------------------------------------------------------------
+mk_npm_stub() { # mk_npm_stub <dir>
+  local d="$1"
+  mkdir -p "$d"
+  cat > "$d/npm" <<'STUB'
+#!/bin/sh
+# Offline `npm pack <spec>` stub. Builds a tiny tarball in the CWD.
+[ "${1:-}" = pack ] || exit 1
+: > "${MMX_TEST_NPM_MARK:?}"
+[ "${MMX_TEST_NPM_MODE:-fail}" = fail ] && exit 1
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/package"
+printf '{"name":"%s","version":"0.0.0"}\n' "$2" > "$tmp/package/package.json"
+case "${MMX_TEST_NPM_MODE}" in
+  node) echo x > "$tmp/package/keyring.linux-x64-gnu.node" ;;
+  bin)  mkdir -p "$tmp/package/bin"
+        printf '#!/bin/sh\n' > "$tmp/package/bin/esbuild"
+        chmod 0644 "$tmp/package/bin/esbuild" ;;
+esac
+tar -czf stub-pkg.tgz -C "$tmp" package || exit 1
+rm -rf "$tmp"
+echo stub-pkg.tgz
+STUB
+  chmod +x "$d/npm"
+}
+
+case_native_pkgs_keyring_esbuild() {
+  (
+    set -u
+    . "$ROOT/scripts/lib_common.sh"
+    . "$ROOT/scripts/lib_native_pkgs.sh"
+    local stub="$SBOX/stub-npm"
+    mk_npm_stub "$stub"
+    export PATH="$stub:$PATH"
+    export MMX_TEST_NPM_MARK="$SBOX/npm-invoked.mark"
+    unset MMX_LIBC || true
+
+    # --- main package missing => no-op, npm never touched -------------------
+    local nm="$SBOX/nm-pkgs-empty"
+    rm -rf "$nm"; mkdir -p "$nm"
+    : > "$MMX_TEST_NPM_MARK"
+    native_install_napi_keyring "$nm" x64 >"$SBOX/kr-empty.log" 2>&1 || exit 1
+    native_install_esbuild_linux  "$nm" x64 >>"$SBOX/kr-empty.log" 2>&1 || exit 1
+    [ ! -s "$MMX_TEST_NPM_MARK" ] || { echo "npm called with no main package" >&2; exit 1; }
+    [ -z "$(ls -A "$nm")" ] || { echo "no-op run created files" >&2; exit 1; }
+
+    # --- already present => no npm call ------------------------------------
+    local nm2="$SBOX/nm-pkgs-present"
+    rm -rf "$nm2"
+    mkdir -p "$nm2/@napi-rs/keyring" "$nm2/@napi-rs/keyring-linux-x64-gnu" \
+             "$nm2/esbuild" "$nm2/@esbuild/linux-x64/bin"
+    printf '{"name":"@napi-rs/keyring","version":"2.1.1"}\n' > "$nm2/@napi-rs/keyring/package.json"
+    printf '{"name":"esbuild","version":"0.25.12"}\n'         > "$nm2/esbuild/package.json"
+    echo x > "$nm2/@napi-rs/keyring-linux-x64-gnu/keyring.linux-x64-gnu.node"
+    echo x > "$nm2/@esbuild/linux-x64/bin/esbuild"
+    : > "$MMX_TEST_NPM_MARK"
+    native_install_napi_keyring "$nm2" x64 >"$SBOX/kr-present.log" 2>&1 || exit 1
+    native_install_esbuild_linux  "$nm2" x64 >>"$SBOX/kr-present.log" 2>&1 || exit 1
+    [ ! -s "$MMX_TEST_NPM_MARK" ] || { echo "npm called although package was present" >&2; exit 1; }
+    grep -q 'already present' "$SBOX/kr-present.log" || { echo "no 'already present' note" >&2; exit 1; }
+
+    # --- failing npm => warn, no partial dir, rc 0 --------------------------
+    local nm3="$SBOX/nm-pkgs-fail"
+    rm -rf "$nm3"
+    mkdir -p "$nm3/@napi-rs/keyring" "$nm3/esbuild"
+    printf '{"name":"@napi-rs/keyring","version":"2.1.1"}\n' > "$nm3/@napi-rs/keyring/package.json"
+    printf '{"name":"esbuild","version":"0.25.12"}\n'         > "$nm3/esbuild/package.json"
+    export MMX_TEST_NPM_MODE=fail
+    native_install_napi_keyring "$nm3" x64 >"$SBOX/kr-fail.log" 2>&1 || exit 1
+    native_install_esbuild_linux  "$nm3" x64 >>"$SBOX/kr-fail.log" 2>&1 || exit 1
+    [ ! -e "$nm3/@napi-rs/keyring-linux-x64-gnu" ] || { echo "keyring left a partial dir" >&2; exit 1; }
+    [ ! -e "$nm3/@esbuild/linux-x64" ]              || { echo "esbuild left a partial dir" >&2; exit 1; }
+    grep -q 'model-access credential storage will be unavailable' "$SBOX/kr-fail.log" \
+      || { echo "missing keyring consequence warning" >&2; cat "$SBOX/kr-fail.log" >&2; exit 1; }
+    grep -q 'plugin workspace compilation will be unavailable' "$SBOX/kr-fail.log" \
+      || { echo "missing esbuild consequence warning" >&2; cat "$SBOX/kr-fail.log" >&2; exit 1; }
+
+    # --- tarball without the expected binary => dir removed + warn ----------
+    local nm4="$SBOX/nm-pkgs-nobin"
+    rm -rf "$nm4"
+    mkdir -p "$nm4/@napi-rs/keyring" "$nm4/esbuild"
+    printf '{"name":"@napi-rs/keyring","version":"2.1.1"}\n' > "$nm4/@napi-rs/keyring/package.json"
+    printf '{"name":"esbuild","version":"0.25.12"}\n'         > "$nm4/esbuild/package.json"
+    export MMX_TEST_NPM_MODE=empty
+    native_install_napi_keyring "$nm4" x64 >"$SBOX/kr-nobin.log" 2>&1 || exit 1
+    native_install_esbuild_linux  "$nm4" x64 >>"$SBOX/kr-nobin.log" 2>&1 || exit 1
+    [ ! -e "$nm4/@napi-rs/keyring-linux-x64-gnu" ] || { echo "incomplete keyring dir kept" >&2; exit 1; }
+    [ ! -e "$nm4/@esbuild/linux-x64" ]              || { echo "incomplete esbuild dir kept" >&2; exit 1; }
+    grep -q 'model-access credential storage will be unavailable' "$SBOX/kr-nobin.log" || exit 1
+    grep -q 'plugin workspace compilation will be unavailable' "$SBOX/kr-nobin.log" || exit 1
+
+    # --- happy path: fetched, verified, executable bit set ------------------
+    local nm5="$SBOX/nm-pkgs-ok"
+    rm -rf "$nm5"
+    mkdir -p "$nm5/@napi-rs/keyring" "$nm5/esbuild"
+    printf '{"name":"@napi-rs/keyring","version":"2.1.1"}\n' > "$nm5/@napi-rs/keyring/package.json"
+    printf '{"name":"esbuild","version":"0.25.12"}\n'         > "$nm5/esbuild/package.json"
+    export MMX_TEST_NPM_MODE=node
+    native_install_napi_keyring "$nm5" x64 >"$SBOX/kr-ok.log" 2>&1 || exit 1
+    export MMX_TEST_NPM_MODE=bin
+    native_install_esbuild_linux "$nm5" x64 >>"$SBOX/kr-ok.log" 2>&1 || exit 1
+    find "$nm5/@napi-rs/keyring-linux-x64-gnu" -type f -name '*.node' -print -quit \
+      | grep -q . || { echo "keyring .node not installed" >&2; exit 1; }
+    [ -x "$nm5/@esbuild/linux-x64/bin/esbuild" ] \
+      || { echo "esbuild binary not installed/executable" >&2; exit 1; }
+    exit 0
+  )
+}
+run_case "7b keyring/esbuild installers: no-op, skip, degrade, install (offline)" \
+  case_native_pkgs_keyring_esbuild
+
+case_warn_missing_linux_pkgs() {
+  (
+    set -u
+    . "$ROOT/scripts/lib_common.sh"
+    . "$ROOT/scripts/lib_native_pkgs.sh"
+    local nm="$SBOX/nm-warn"
+    rm -rf "$nm"
+    mkdir -p "$nm/@napi-rs/keyring-darwin-arm64" \
+             "$nm/@esbuild/darwin-x64" \
+             "$nm/@esbuild/darwin-arm64" \
+             "$nm/@good/pkg-darwin-x64" \
+             "$nm/@good/pkg-linux-x64" \
+             "$nm/@good/pkg-win32-x64" \
+             "$nm/@unrelated/thing"
+    # Missing counterparts must be reported once per prefix.
+    native_warn_missing_linux_platform_pkgs "$nm" x64 >"$SBOX/warn-missing.log" 2>&1 \
+      || { echo "warning sweep returned non-zero" >&2; exit 1; }
+    grep -q 'no Linux platform package for @napi-rs/keyring (found @napi-rs/keyring-darwin-arm64)' \
+      "$SBOX/warn-missing.log" || { echo "keyring not reported" >&2; cat "$SBOX/warn-missing.log" >&2; exit 1; }
+    grep -q 'no Linux platform package for @esbuild (found @esbuild/darwin-' \
+      "$SBOX/warn-missing.log" || { echo "esbuild not reported" >&2; cat "$SBOX/warn-missing.log" >&2; exit 1; }
+    # ...and exactly once, even though @esbuild has two darwin siblings.
+    [ "$(grep -c 'no Linux platform package for @esbuild' "$SBOX/warn-missing.log")" -eq 1 ] \
+      || { echo "esbuild reported more than once" >&2; cat "$SBOX/warn-missing.log" >&2; exit 1; }
+    # A scope with a linux-<arch> sibling stays silent (also for its win32 dir).
+    ! grep -q '@good' "$SBOX/warn-missing.log" \
+      || { echo "false positive for a scope with a linux sibling" >&2; cat "$SBOX/warn-missing.log" >&2; exit 1; }
+    # A directory with no darwin/win32 segment is ignored, and an empty tree is fine.
+    native_warn_missing_linux_platform_pkgs "$SBOX/nm-nonexistent" x64 >/dev/null 2>&1 || exit 1
+    exit 0
+  )
+}
+run_case "7c missing-Linux-platform-package sweep warns once per prefix, silent otherwise" \
+  case_warn_missing_linux_pkgs
 
 # ============================================================================
 # Group 8: the test run did not dirty the repository

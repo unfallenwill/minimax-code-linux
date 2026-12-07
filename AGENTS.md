@@ -105,6 +105,14 @@ authoritative reference. Summary:
 | `@nut-tree/node-mac-permissions` | macOS-only TCC API. **Stub** with a no-op `Proxy` shim. |
 | `@mariozechner/clipboard`, `@vscode/ripgrep` | Bundled darwin subpackages only. **Install** the linux platform package from npm at the pinned version. |
 | `node-pty` | No linux prebuilds at all. **Build from source** against Electron headers (`pty.node` via node-gyp) + compile `spawn-helper` with `g++` (binding.gyp only registers it on macOS, but `pty.cc` execvp()s it unconditionally on Linux). |
+| `@napi-rs/keyring` | JS-only main package plus an empty `@napi-rs/keyring-darwin-arm64`; the OS secret-store adapter has no fallback (`secret_store_unavailable`). **Install** `@napi-rs/keyring-linux-<arch>-<libc>` from npm at the pinned version. |
+| `esbuild` | Bundled `@esbuild/darwin-*` only; `esbuild-binary.js` returns `{ok:false}` without `@esbuild/linux-<arch>/bin/esbuild`. **Install** `@esbuild/linux-<arch>` from npm at the pinned version and `chmod 0755` its binary. |
+
+`native_warn_missing_linux_platform_pkgs` runs last over the same tree: any
+`@<scope>/<name>` directory containing a `darwin`/`win32` segment whose package
+prefix has no `linux-<arch>` / `linux-<arch>-<libc>` sibling is warned about at
+build time (never fatal), so a newly bundled native dependency shows up as a
+warning instead of a silent runtime feature loss.
 
 There is no opencode binary to swap: the agent runtime is the pure-JS
 `@mavis/local-runtime` under `resources/app/node_modules`. The addon passes are

@@ -159,16 +159,24 @@ native_stub_mac_permissions "$GUI_ROOT/node_modules"
 native_install_mariozechner_clipboard "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 native_install_vscode_ripgrep         "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 native_install_node_pty_linux         "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH" "$ELECTRON_VERSION"
+# @napi-rs/keyring (model-access credential storage) and esbuild (plugin
+# workspace compilation) also ship darwin-only platform packages in 3.1.24;
+# both have no runtime fallback, so fetch the Linux packages here.
+native_install_napi_keyring           "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
+native_install_esbuild_linux          "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
+# The DMG ships only @trycua/cua-driver-darwin-*, but upstream also publishes a
+# Linux build of the same driver. Pull it from npm so the computer-use skill can
+# load its native library instead of missing it entirely. It runs BEFORE the
+# sweep below so the sweep sees the Linux package and stays quiet.
+native_install_cua_driver             "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
+# Build-time safety net: report any bundled darwin/win32 platform package that
+# still has no Linux counterpart, instead of failing silently at runtime.
+native_warn_missing_linux_platform_pkgs "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 
 info "==> Replacing bundled agent binaries for Linux"
 # session-transfer ships as a darwin-x64 Mach-O binary with no Linux equivalent
 # upstream; build our own so session handoff can transfer sessions on Linux.
 native_build_session_transfer_client "$STAGING/resources/resources" "$MMX_NPM_ARCH"
-
-# The DMG ships only @trycua/cua-driver-darwin-*, but upstream also publishes a
-# Linux build of the same driver. Pull it from npm so the computer-use skill can
-# load its native library instead of missing it entirely.
-native_install_cua_driver "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 
 info "==> Installing Linux Electron $ELECTRON_VERSION (linux-$MMX_ELECTRON_ARCH)"
 electron_install "$ELECTRON_VERSION" "$MMX_ELECTRON_ARCH" "$STAGING"

@@ -109,6 +109,144 @@ native_install_vscode_ripgrep() {
   return 0
 }
 
+# True when <dir> is a package directory that contains at least one *.node
+# binary (any depth). Used to decide "already present" / "fetch worked".
+_native_has_node_file() {
+  local dir="$1"
+  [ -d "$dir" ] || return 1
+  find "$dir" -type f -name '*.node' -print -quit 2>/dev/null | grep -q .
+}
+
+# Install the Linux platform package for @napi-rs/keyring. The DMG bundles the
+# JS-only main package plus an EMPTY @napi-rs/keyring-darwin-arm64, so
+# require('@napi-rs/keyring') in
+# local-runtime-v2/dist/service/model-access-extension/credentials/os-secret-store.adapter.js
+# throws `secret_store_unavailable` on Linux. That adapter has no fallback, so
+# model-access credential storage is dead without this package.
+# $1 = node_modules dir, $2 = npm arch (x64)
+native_install_napi_keyring() {
+  local nm="$1" arch="$2"
+  local main="$nm/@napi-rs/keyring"
+  [ -d "$main" ] || { info "no @napi-rs/keyring in $nm; skipping"; return 0; }
+
+  local ver
+  ver="$(_native_pkg_version "$main")"
+  [ -n "$ver" ] || ver="2.1.1"
+
+  local libc="${MMX_LIBC:-gnu}"
+  local pkg="@napi-rs/keyring-linux-${arch}-${libc}"
+  local dir="$nm/$pkg"
+  if _native_has_node_file "$dir"; then
+    info "$pkg already present"; return 0
+  fi
+
+  info "Installing $pkg@$ver (model-access credential storage) ..."
+  if _native_fetch_pkg "$pkg@$ver" "$dir" "model-access credential storage will be unavailable"; then
+    if _native_has_node_file "$dir"; then
+      info "Installed $pkg"
+      return 0
+    fi
+    rm -rf "$dir"
+    warn "$pkg contains no *.node binary; model-access credential storage will be unavailable"
+  fi
+  return 0
+}
+
+# Install the Linux platform package for esbuild. The DMG bundles esbuild plus
+# @esbuild/darwin-{arm64,x64} only; without @esbuild/linux-<arch>,
+# local-runtime-v2/dist/service/plugin-extension/workspace/esbuild-binary.js
+# returns {ok:false, detail:"esbuild is unavailable ..."} and plugin workspace
+# compilation is dead. The app ships unpacked (no asar), so the binary is used
+# from its real path and needs the executable bit.
+# $1 = node_modules dir, $2 = npm arch (x64)
+native_install_esbuild_linux() {
+  local nm="$1" arch="$2"
+  local main="$nm/esbuild"
+  [ -d "$main" ] || { info "no esbuild in $nm; skipping"; return 0; }
+
+  local ver
+  ver="$(_native_pkg_version "$main")"
+  [ -n "$ver" ] || ver="0.25.12"
+
+  local pkg="@esbuild/linux-${arch}"
+  local dir="$nm/$pkg"
+  if [ -f "$dir/bin/esbuild" ]; then
+    info "$pkg already present"; return 0
+  fi
+
+  info "Installing $pkg@$ver (plugin workspace compilation) ..."
+  if _native_fetch_pkg "$pkg@$ver" "$dir" "plugin workspace compilation will be unavailable"; then
+    if [ -f "$dir/bin/esbuild" ]; then
+      if chmod 0755 "$dir/bin/esbuild" 2>/dev/null; then
+        info "Installed $pkg"
+        return 0
+      fi
+      rm -rf "$dir"
+      warn "could not mark $pkg/bin/esbuild executable; plugin workspace compilation will be unavailable"
+      return 0
+    fi
+    rm -rf "$dir"
+    warn "$pkg is missing bin/esbuild; plugin workspace compilation will be unavailable"
+  fi
+  return 0
+}
+
+# Build-time safety net: warn about bundled platform packages that have no
+# Linux counterpart, instead of failing silently at runtime. Upstream prunes
+# optionalDependencies to the macOS host, so every new native dependency shows
+# up here as a `*-darwin-*` / `*-win32-*` sibling with no `*-linux-<arch>` one.
+#
+# For each directory node_modules/@<scope>/<name> whose <name> contains a
+# `darwin` or `win32` segment, the package prefix is
+# `@<scope>/<everything before that segment>`; when nothing precedes the
+# segment the prefix is the scope itself (`@esbuild/darwin-x64` -> `@esbuild`,
+# whose Linux counterpart is `@esbuild/linux-x64`). A prefix is reported once
+# when neither `<base>-linux-<arch>` nor `<base>-linux-<arch>-<libc>` exists
+# for libc in gnu/musl. The TARGET arch is used, never the arch in the
+# directory name. Never fails the build.
+# $1 = node_modules dir, $2 = npm arch (x64)
+native_warn_missing_linux_platform_pkgs() {
+  local nm="$1" arch="$2"
+  [ -d "$nm" ] || return 0
+  local seen=" " scope_dir scope dir name rest seg head found ok candidate libc prefix
+
+  for scope_dir in "$nm"/@*; do
+    [ -d "$scope_dir" ] || continue
+    scope="${scope_dir##*/}"
+    for dir in "$scope_dir"/*; do
+      [ -d "$dir" ] || continue
+      name="${dir##*/}"
+      # Split <name> on '-' and stop at the first darwin/win32 segment.
+      head=""; found=0; rest="$name"
+      while [ -n "$rest" ]; do
+        case "$rest" in
+          *-*) seg="${rest%%-*}"; rest="${rest#*-}" ;;
+          *)   seg="$rest"; rest="" ;;
+        esac
+        if [ "$seg" = darwin ] || [ "$seg" = win32 ]; then found=1; break; fi
+        head="${head:+$head-}$seg"
+      done
+      [ "$found" -eq 1 ] || continue
+
+      if [ -n "$head" ]; then prefix="$scope/$head"; else prefix="$scope"; fi
+      case "$seen" in *" $prefix "*) continue ;; esac
+      seen="$seen$prefix "
+
+      ok=0
+      for libc in gnu musl; do
+        # <head> carries no trailing '-', so re-add the separator when present;
+        # an empty head (e.g. @esbuild/darwin-x64) yields @esbuild/linux-<arch>.
+        for candidate in "${head:+$head-}linux-${arch}" "${head:+$head-}linux-${arch}-${libc}"; do
+          if [ -d "$nm/$scope/$candidate" ]; then ok=1; fi
+        done
+      done
+      if [ "$ok" -eq 1 ]; then continue; fi
+      warn "no Linux platform package for $prefix (found $scope/$name); features that need it will be unavailable on Linux"
+    done
+  done
+  return 0
+}
+
 # Install the Linux Cua Driver native package used by the computer-use skill.
 #
 # The macOS DMG ships only @trycua/cua-driver-darwin-{x64,arm64}: npm prunes
