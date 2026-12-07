@@ -2,6 +2,8 @@ package main
 
 import (
 	"archive/tar"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +26,7 @@ type snapshotEntry struct {
 	absolute string
 	relative string
 	size     int64
+	sha256   string
 }
 
 func pathEscapesRoot(rel string) bool {
@@ -57,7 +60,16 @@ func collectSnapshotFiles(root string) ([]snapshotEntry, error) {
 		if pathEscapesRoot(rel) {
 			return fmt.Errorf("snapshot path escapes root: %s", rel)
 		}
-		entries = append(entries, snapshotEntry{absolute: path, relative: filepath.ToSlash(rel), size: info.Size()})
+		sum, err := hashFile(path)
+		if err != nil {
+			return fmt.Errorf("unable to hash snapshot file: %w", err)
+		}
+		entries = append(entries, snapshotEntry{
+			absolute: path,
+			relative: filepath.ToSlash(rel),
+			size:     info.Size(),
+			sha256:   sum,
+		})
 		return nil
 	})
 	if err != nil {
@@ -77,6 +89,11 @@ func newBundle(root string) (*tarStreamReader, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newBundleFromEntries(root, entries)
+}
+
+// newBundleFromEntries builds the bundle from an already scanned snapshot.
+func newBundleFromEntries(root string, entries []snapshotEntry) (*tarStreamReader, error) {
 	return newTarStreamReader(root, entries)
 }
 
@@ -203,6 +220,26 @@ func (t *tarStreamReader) Close() error {
 }
 
 func (t *tarStreamReader) ReadAt(p []byte, off int64) (int, error) { return t.reader.ReadAt(p, off) }
+
+// SHA256 returns the digest of the whole bundle, which is what the relay
+// checks against the size_bytes/sha256 pair sent with the begin request.
+func (t *tarStreamReader) SHA256() (string, error) {
+	h := sha256.New()
+	buffer := make([]byte, 1<<20)
+	var offset int64
+	for offset < t.total {
+		size := int64(len(buffer))
+		if t.total-offset < size {
+			size = t.total - offset
+		}
+		if err := readFullAt(t, buffer[:size], offset); err != nil {
+			return "", err
+		}
+		h.Write(buffer[:size])
+		offset += size
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
 
 // writeTarHeader is the single header-construction path; both the real bundle
 // and the test helper buildTar go through it so they cannot diverge.

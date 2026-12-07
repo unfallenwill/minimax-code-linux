@@ -73,8 +73,9 @@ type refreshAuthMessage struct {
 // Terminal result. "type" must be absent so the host treats it as the result
 // rather than a protocol error.
 type resultMessage struct {
-	Success   bool  `json:"success"`
-	Retryable *bool `json:"retryable,omitempty"`
+	Success   bool   `json:"success"`
+	Error     string `json:"error,omitempty"`
+	Retryable *bool  `json:"retryable,omitempty"`
 }
 
 // Messages we receive on stdin after the configuration.
@@ -91,9 +92,10 @@ func errWriter() io.Writer { return os.Stderr }
 // emitResult writes the terminal result line exactly once.
 func emitResult(success, retryable bool) {
 	msg := resultMessage{Success: success}
-	// The host rejects `retryable: true` alongside `success: true`, so only
-	// send the field when it is meaningful.
 	if !success {
+		// The host ignores the error text, but the official always reports
+		// the same generic message.
+		msg.Error = "session transfer failed"
 		r := retryable
 		msg.Retryable = &r
 	}
@@ -128,6 +130,10 @@ func readConfiguration(r *bufio.Reader) (*Configuration, error) {
 	return &cfg, nil
 }
 
+// maxConfigLineBytes is the limit the official decoder applies to the
+// configuration line.
+const maxConfigLineBytes = 16 << 20
+
 // readLine returns the next newline-terminated line. The host always terminates
 // the configuration with a newline, so a final unterminated chunk is treated as
 // EOF-with-partial-data rather than a valid line.
@@ -139,20 +145,10 @@ func readLine(r *bufio.Reader) (string, error) {
 		}
 		return "", err
 	}
+	if len(line) > maxConfigLineBytes {
+		return "", fmt.Errorf("configuration line is too long")
+	}
 	return line[:len(line)-1], nil
-}
-
-// parseInt64Safe mirrors the host's Number.isSafeInteger check.
-func parseInt64Safe(v any) (int64, bool) {
-	f, ok := v.(float64)
-	if !ok {
-		return 0, false
-	}
-	n := int64(f)
-	if float64(n) != f {
-		return 0, false
-	}
-	return n, true
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

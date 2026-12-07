@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,23 +8,53 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
-// uploadBundle streams the snapshot at local_path as an uncompressed tar and
-// uploads it to the relay-signed object in PartSize chunks.
-//
-// The flow mirrors the darwin binary's oss_upload.go / multipart.go:
-//  1. POST /objects/begin   -> upload_id, part_size, part_count
-//  2. POST /objects/sign    -> signed URLs for the parts that are still missing
-//  3. PUT each part          -> collect the ETag returned by the object store
-//  4. POST /objects/complete-> hand the part list back to the relay
+// Upload flow
+// -----------
+//  1. resolve local_path to an existing directory and scan it (digests included)
+//  2. validate the scan against the approved manifest (config.files)
+//  3. build the tar bundle and measure its size and sha256
+//  4. POST /objects/begin with size_bytes/sha256/format
+//  5. tile the bundle into parts, merge the local checkpoint with the server's
+//     completed_parts, sign and PUT the pending parts
+//  6. POST /objects/complete; success iff the relay answers uploaded == true
 
 type uploadProgress func(uploaded, total int64)
+
+// uploadCheckpoint is the official checkpoint file.
+type uploadCheckpoint struct {
+	Version      int                    `json:"version"`
+	Identity     string                 `json:"identity"`
+	SourceSize   int64                  `json:"source_size"`
+	SourceSHA256 string                 `json:"source_sha256"`
+	PartSize     int64                  `json:"part_size"`
+	Completed    []uploadCheckpointPart `json:"completed"`
+}
+
+type uploadCheckpointPart struct {
+	Number int    `json:"number"`
+	Offset int64  `json:"offset"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+	ETag   string `json:"etag"`
+}
+
+// uploadPartState is one finished part.
+type uploadPartState struct {
+	number int
+	offset int64
+	size   int64
+	sha256 string
+	etag   string
+}
 
 func runUpload(ctx context.Context, cfg *Configuration, control *transferControlClient, report uploadProgress) error {
 	snapshotRoot, err := resolveSnapshotRoot(cfg.LocalPath)
@@ -33,49 +62,109 @@ func runUpload(ctx context.Context, cfg *Configuration, control *transferControl
 		return err
 	}
 
-	begin, err := beginUpload(ctx, control, cfg)
+	if !isLowerHex64(cfg.ManifestHash) {
+		return validationErrorf("approved transfer manifest mismatch")
+	}
+
+	entries, err := collectSnapshotFiles(snapshotRoot)
 	if err != nil {
 		return err
 	}
-	if begin.PartSize <= 0 {
-		return fmt.Errorf("multipart part size invalid: %d", begin.PartSize)
+	if err := validateApprovedManifest(entries, cfg.Files); err != nil {
+		return err
 	}
 
-	// Build the bundle ONCE and derive the part layout from the measured byte
-	// length of the finished stream. Planning the parts from a separate walk
-	// plus header arithmetic used to disagree with archive/tar whenever an
-	// entry needed PAX extended headers (long or non-ASCII paths), which
-	// silently corrupted every part boundary after that entry.
-	stream, err := newBundle(snapshotRoot)
+	// The bundle is built once and the part layout is derived from its
+	// measured byte length; archive/tar may emit extra blocks per entry, so
+	// any duplicated header arithmetic would drift.
+	stream, err := newBundleFromEntries(snapshotRoot, entries)
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
 
-	plan := planUploadParts(stream.total, begin.PartSize)
-	total := plan.totalSize
-	report(0, total)
-
-	completed, err := reconcileUploadCheckpoint(cfg, begin, plan)
+	bundleSize := stream.total
+	bundleSHA, err := stream.SHA256()
 	if err != nil {
 		return err
 	}
 
-	if err := uploadParts(ctx, control, cfg, begin, stream, plan, completed, report); err != nil {
+	begin, err := beginUpload(ctx, control, cfg, bundleSize, bundleSHA)
+	if err != nil {
+		return err
+	}
+	if begin.Uploaded {
+		// The relay already holds the whole object: nothing to upload and
+		// nothing to complete.
+		report(bundleSize, bundleSize)
+		return nil
+	}
+	if begin.PartSize <= 0 {
+		return validationErrorf("multipart part size invalid: %d", begin.PartSize)
+	}
+
+	plan := planUploadParts(bundleSize, begin.PartSize)
+	identity := uploadIdentity(control.transferID, begin.UploadID, cfg.ManifestHash, cfg.SourceRevisionID)
+
+	completed, err := reconcileUploadCheckpoint(cfg, identity, bundleSize, bundleSHA, begin, plan)
+	if err != nil {
 		return err
 	}
 
-	return completeUpload(ctx, control, cfg, begin, plan, completed)
+	persist := func() error {
+		return writeUploadCheckpoint(cfg, identity, bundleSize, bundleSHA, begin, plan, completed, stream)
+	}
+	if err := persist(); err != nil {
+		return err
+	}
+
+	if err := uploadParts(ctx, control, begin, stream, plan, completed, persist, report); err != nil {
+		return err
+	}
+	return completeUpload(ctx, control, begin, plan, completed)
 }
 
-func beginUpload(ctx context.Context, control *transferControlClient, cfg *Configuration) (*objectTransferBeginResponse, error) {
+// validateApprovedManifest compares the scanned snapshot with the manifest the
+// host approved. Any difference fails the transfer before a single HTTP
+// request is made.
+func validateApprovedManifest(entries []snapshotEntry, approved []SnapshotFile) error {
+	if len(approved) > 10000 || len(entries) > 10000 {
+		return validationErrorf("approved transfer manifest mismatch")
+	}
+	if len(entries) != len(approved) {
+		return validationErrorf("approved transfer manifest mismatch")
+	}
+	byPath := make(map[string]SnapshotFile, len(approved))
+	for _, file := range approved {
+		if err := validateSnapshotPath(file.RelativePath); err != nil {
+			return validationErrorf("approved transfer manifest mismatch")
+		}
+		if _, seen := byPath[file.RelativePath]; seen {
+			return validationErrorf("approved transfer manifest mismatch")
+		}
+		byPath[file.RelativePath] = file
+	}
+	for _, entry := range entries {
+		file, ok := byPath[entry.relative]
+		if !ok {
+			return validationErrorf("approved transfer manifest mismatch")
+		}
+		if file.SizeBytes != entry.size || file.SHA256 != entry.sha256 {
+			return validationErrorf("approved transfer manifest mismatch")
+		}
+	}
+	return nil
+}
+
+func beginUpload(ctx context.Context, control *transferControlClient, cfg *Configuration, bundleSize int64, bundleSHA string) (*objectTransferBeginResponse, error) {
 	var resp objectTransferBeginResponse
-	req := objectTransferBeginRequest{
-		Direction:        cfg.Direction,
-		RemoteRoot:       cfg.RemoteRoot,
-		SourceRevisionID: cfg.SourceRevisionID,
-		ManifestHash:     cfg.ManifestHash,
+	req := &objectTransferBeginRequest{
+		Format:           controlFormat,
+		SizeBytes:        bundleSize,
+		SHA256:           bundleSHA,
 		Files:            cfg.Files,
+		ManifestHash:     cfg.ManifestHash,
+		SourceRevisionID: cfg.SourceRevisionID,
 	}
 	err := withRetry(ctx, 4, func(ctx context.Context) error {
 		return control.do(ctx, "/objects/begin", req, &resp)
@@ -103,8 +192,7 @@ type uploadPlan struct {
 // planUploadParts tiles the tar stream [0,totalSize) into contiguous, evenly
 // bounded parts that cover it exactly once. It deliberately knows nothing
 // about tar internals: the caller must pass the measured size of the real
-// bundle (tarStreamReader.total), so part boundaries always match the bytes
-// that are actually uploaded.
+// bundle, so part boundaries always match the bytes that are uploaded.
 func planUploadParts(totalSize, partSize int64) *uploadPlan {
 	plan := &uploadPlan{partSize: partSize, totalSize: totalSize}
 	offset := int64(0)
@@ -120,254 +208,461 @@ func planUploadParts(totalSize, partSize int64) *uploadPlan {
 	return plan
 }
 
-// uploadParts walks the plan, asks the relay to sign the parts we still need,
-// and PUTs them concurrently. The stream must be the same bundle whose measured
-// size produced the plan; parts are read from it at their planned offsets.
+// uploadParts asks the relay to sign the parts we still need and PUTs them
+// concurrently. Every finished part is recorded in the checkpoint immediately.
 func uploadParts(
 	ctx context.Context,
 	control *transferControlClient,
-	cfg *Configuration,
 	begin *objectTransferBeginResponse,
 	stream *tarStreamReader,
 	plan *uploadPlan,
-	completed map[int]string,
+	completed map[int]uploadPartState,
+	persist func() error,
 	report uploadProgress,
 ) error {
-	byNumber := make(map[int]filePartPlan, len(plan.parts))
-	var pending []filePartPlan
-	for _, part := range plan.parts {
-		byNumber[part.partNumber] = part
-		if _, done := completed[part.partNumber]; done {
-			continue
-		}
-		pending = append(pending, part)
-	}
-
-	// Resume accounting: bytes already accepted by a previous attempt.
+	pending := make([]filePartPlan, 0, len(plan.parts))
 	var uploaded int64
 	for _, part := range plan.parts {
 		if _, done := completed[part.partNumber]; done {
 			uploaded += part.size
+			continue
 		}
+		pending = append(pending, part)
 	}
 	report(uploaded, plan.totalSize)
-
-	if len(pending) > 0 {
-		const maxConcurrency = 4
-		sem := make(chan struct{}, maxConcurrency)
-		var (
-			mu       sync.Mutex
-			firstErr error
-			wg       sync.WaitGroup
-		)
-		for _, part := range pending {
-			part := part
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				etag, err := uploadOnePart(ctx, control, cfg, begin, stream, part)
-				mu.Lock()
-				if err != nil {
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-					return
-				}
-				completed[part.partNumber] = etag
-				uploaded += part.size
-				report(min64(uploaded, plan.totalSize), plan.totalSize)
-				mu.Unlock()
-			}()
-			// firstErr is written by the workers under mu; the spawn loop must
-			// read it under the same lock (previously this was a data race).
-			mu.Lock()
-			err := firstErr
-			mu.Unlock()
-			if err != nil {
-				break
-			}
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return firstErr
-		}
+	if len(pending) == 0 {
+		return nil
 	}
 
-	// Persist the checkpoint so an interrupted upload can resume.
-	if err := writeUploadCheckpoint(cfg, begin, completed, plan); err != nil {
+	signed, err := signParts(ctx, control, begin, pending, plan)
+	if err != nil {
 		return err
 	}
-	report(plan.totalSize, plan.totalSize)
+
+	concurrency := begin.MaxConcurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > 8 {
+		concurrency = 8
+	}
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, concurrency)
+	)
+	for _, part := range pending {
+		part := part
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			etag, sum, err := uploadOnePart(ctx, control, begin, signed[part.partNumber], stream, part)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			completed[part.partNumber] = uploadPartState{
+				number: part.partNumber,
+				offset: part.offset,
+				size:   part.size,
+				sha256: sum,
+				etag:   etag,
+			}
+			uploaded += part.size
+			report(min64(uploaded, plan.totalSize), plan.totalSize)
+			if persist != nil {
+				if perr := persist(); perr != nil && firstErr == nil {
+					firstErr = perr
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
 	return nil
 }
 
-func writeUploadCheckpoint(cfg *Configuration, begin *objectTransferBeginResponse, completed map[int]string, plan *uploadPlan) error {
-	parts := make([]completedPart, 0, len(completed))
-	for number, etag := range completed {
-		parts = append(parts, completedPart{PartNumber: number, ETag: etag})
+// signParts signs the pending parts in one request.
+func signParts(ctx context.Context, control *transferControlClient, begin *objectTransferBeginResponse, pending []filePartPlan, plan *uploadPlan) (map[int]objectTransferSignedPart, error) {
+	numbers := make([]int, 0, len(pending))
+	for _, part := range pending {
+		numbers = append(numbers, part.partNumber)
 	}
-	// Stable ordering keeps the checkpoint diffable between attempts.
-	sort.Slice(parts, func(i, j int) bool { return parts[i].PartNumber < parts[j].PartNumber })
-	payload, err := json.Marshal(struct {
-		SourceRevisionID string          `json:"source_revision_id"`
-		UploadID         string          `json:"upload_id"`
-		PartSize         int64           `json:"part_size"`
-		CompletedParts   []completedPart `json:"completed_parts"`
-	}{
-		SourceRevisionID: cfg.SourceRevisionID,
-		UploadID:         begin.UploadID,
-		PartSize:         begin.PartSize,
-		CompletedParts:   parts,
+	req := &objectTransferSignRequest{UploadID: begin.UploadID, PartNumbers: numbers}
+	var resp objectTransferSignResponse
+	err := withRetry(ctx, 4, func(ctx context.Context) error {
+		return control.do(ctx, "/objects/sign", req, &resp)
 	})
 	if err != nil {
-		return fmt.Errorf("unable to encode upload checkpoint: %w", err)
+		return nil, fmt.Errorf("unable to create OSS upload request: %w", err)
 	}
-	path := uploadCheckpointPath(cfg)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
-		return fmt.Errorf("unable to create upload checkpoint: %w", err)
+	signed := make(map[int]objectTransferSignedPart, len(resp.Parts))
+	for _, part := range resp.Parts {
+		if _, duplicate := signed[part.PartNumber]; duplicate {
+			return nil, validationErrorf("OSS signed part plan invalid")
+		}
+		if part.PartNumber < 1 || part.PartNumber > len(plan.parts) {
+			return nil, validationErrorf("OSS signed part plan invalid")
+		}
+		if part.SizeBytes != 0 && part.SizeBytes != plan.parts[part.PartNumber-1].size {
+			return nil, validationErrorf("OSS signed part plan invalid")
+		}
+		if err := validateSignedPart(part, "part"); err != nil {
+			return nil, err
+		}
+		signed[part.PartNumber] = part
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("unable to publish upload checkpoint: %w", err)
+	for _, part := range pending {
+		if _, ok := signed[part.partNumber]; !ok {
+			return nil, validationErrorf("OSS signed part plan invalid: part %d", part.partNumber)
+		}
+	}
+	return signed, nil
+}
+
+// validateSignedPart enforces the official's rules for signed object URLs and
+// headers.
+func validateSignedPart(part objectTransferSignedPart, kind string) error {
+	if part.ExpiresAt > 0 && part.ExpiresAt <= time.Now().UnixMilli() {
+		return retryableErrorf("OSS signed %s expired", kind)
+	}
+	if err := validateAbsoluteURL(part.URL); err != nil {
+		return validationErrorf("OSS %s URL invalid", kind)
+	}
+	if err := validateSignedHeaders(part.Headers); err != nil {
+		return err
+	}
+	if kind == "part" {
+		contentType, ok := headerValue(part.Headers, "content-type")
+		if !ok || contentType != "application/x-tar" {
+			return validationErrorf("OSS signed part plan invalid")
+		}
 	}
 	return nil
 }
 
+// validateAbsoluteURL only requires the URL to parse and to be absolute; the
+// official does not check the scheme any further.
+func validateAbsoluteURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || !parsed.IsAbs() {
+		return validationErrorf("OSS URL invalid")
+	}
+	return nil
+}
+
+// validateSignedHeaders enforces the official's allowlist: only content-type,
+// content-md5 and x-oss-* may travel with a signed request. Every other key is
+// rejected.
+func validateSignedHeaders(headers map[string]string) error {
+	for key := range headers {
+		name := strings.ToLower(strings.TrimSpace(key))
+		if name == "content-type" || name == "content-md5" || strings.HasPrefix(name, "x-oss-") {
+			continue
+		}
+		return validationErrorf("OSS upload headers invalid")
+	}
+	return nil
+}
+
+// headerValue looks a header up case-insensitively and trims its value.
+func headerValue(headers map[string]string, name string) (string, bool) {
+	for key, value := range headers {
+		if strings.EqualFold(strings.TrimSpace(key), name) {
+			return strings.TrimSpace(value), true
+		}
+	}
+	return "", false
+}
+
+// uploadOnePart PUTs exactly the planned slice of the bundle. A retryable
+// failure re-signs that single part and tries once more after 200 ms; the
+// same URL is never reused.
 func uploadOnePart(
 	ctx context.Context,
 	control *transferControlClient,
-	cfg *Configuration,
 	begin *objectTransferBeginResponse,
+	signed objectTransferSignedPart,
 	stream *tarStreamReader,
 	part filePartPlan,
-) (string, error) {
-	var signed objectTransferSignResponse
-	signReq := objectTransferSignRequest{
-		TransferID:  begin.TransferID,
-		UploadID:    begin.UploadID,
-		PartNumbers: []int{part.partNumber},
+) (string, string, error) {
+	etag, sum, err := uploadPartOnce(ctx, signed, stream, part)
+	if err == nil {
+		return etag, sum, nil
 	}
-	err := withRetry(ctx, 4, func(ctx context.Context) error {
-		return control.do(ctx, "/objects/sign", signReq, &signed)
-	})
-	if err != nil {
-		return "", fmt.Errorf("unable to create OSS upload request: %w", err)
+	if !isRetryableError(err) {
+		return "", "", err
 	}
-	if len(signed.Parts) == 0 {
-		return "", fmt.Errorf("OSS signed part plan invalid: part %d", part.partNumber)
+	select {
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	case <-time.After(200 * time.Millisecond):
 	}
-	target := signed.Parts[0]
+	resigned, signErr := signOnePart(ctx, control, begin, part.partNumber)
+	if signErr != nil {
+		return "", "", signErr
+	}
+	return uploadPartOnce(ctx, resigned, stream, part)
+}
 
-	// ReadAt may legally return a short read together with io.EOF; uploading
-	// such a buffer would ship zero-filled tail bytes to the object store, so
-	// loop until the planned slice is fully read and fail on any shortfall.
-	buffer := make([]byte, part.size)
-	if err := readFullAt(stream, buffer, part.offset); err != nil {
-		return "", fmt.Errorf("unable to hash multipart source: %w", err)
+// uploadPartOnce performs a single PUT of the planned slice. The body is
+// streamed from the bundle, never buffered in memory, and every attempt uses a
+// fresh request and a fresh reader.
+func uploadPartOnce(
+	ctx context.Context,
+	signed objectTransferSignedPart,
+	stream *tarStreamReader,
+	part filePartPlan,
+) (string, string, error) {
+	sum, err := hashPart(stream, part)
+	if err != nil {
+		return "", "", fmt.Errorf("unable to hash multipart source: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, signed.URL,
+		io.NewSectionReader(stream, part.offset, part.size))
+	if err != nil {
+		return "", "", err
+	}
+	req.ContentLength = part.size
+	req.Header.Set("Content-Type", "application/x-tar")
+	for key, value := range signed.Headers {
+		req.Header.Set(key, value)
 	}
 
 	client := &http.Client{Timeout: 10 * time.Minute}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.URL, bytes.NewReader(buffer))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Content-Length", itoa(part.size))
-	for k, v := range target.Headers {
-		req.Header.Set(k, v)
-	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", retryableError("OSS part upload failed: %w", err)
+		return "", "", markRetryable(fmt.Errorf("OSS part upload failed: %w", err))
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return "", &controlError{status: resp.StatusCode, body: "part upload rejected"}
+		return "", "", &signedObjectError{status: resp.StatusCode, body: strings.TrimSpace(string(body))}
 	}
 	etag := resp.Header.Get("ETag")
 	if etag == "" {
-		// Some gateways only expose it in the JSON body; fall back to hashing.
-		sum := sha256.Sum256(buffer)
-		etag = `"` + hex.EncodeToString(sum[:]) + `"`
+		return "", "", validationErrorf("OSS part ETag missing")
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return etag, nil
+	return etag, sum, nil
 }
 
-func completeUpload(ctx context.Context, control *transferControlClient, cfg *Configuration, begin *objectTransferBeginResponse, plan *uploadPlan, completed map[int]string) error {
+// hashPart streams the planned slice of the bundle through a hash.
+func hashPart(stream *tarStreamReader, part filePartPlan) (string, error) {
+	hasher := sha256.New()
+	section := io.NewSectionReader(stream, part.offset, part.size)
+	if _, err := io.Copy(hasher, section); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// signOnePart signs a single part again.
+func signOnePart(ctx context.Context, control *transferControlClient, begin *objectTransferBeginResponse, number int) (objectTransferSignedPart, error) {
+	req := &objectTransferSignRequest{UploadID: begin.UploadID, PartNumbers: []int{number}}
+	var resp objectTransferSignResponse
+	if err := withRetry(ctx, 4, func(ctx context.Context) error {
+		return control.do(ctx, "/objects/sign", req, &resp)
+	}); err != nil {
+		return objectTransferSignedPart{}, fmt.Errorf("unable to create OSS upload request: %w", err)
+	}
+	for _, part := range resp.Parts {
+		if part.PartNumber != number {
+			continue
+		}
+		if err := validateSignedPart(part, "part"); err != nil {
+			return objectTransferSignedPart{}, err
+		}
+		return part, nil
+	}
+	return objectTransferSignedPart{}, validationErrorf("OSS signed part plan invalid: part %d", number)
+}
+
+// completeUpload hands the part list back to the relay. The transfer only
+// counts as done when the relay answers uploaded == true.
+func completeUpload(ctx context.Context, control *transferControlClient, begin *objectTransferBeginResponse, plan *uploadPlan, completed map[int]uploadPartState) error {
 	parts := make([]completedPart, 0, len(plan.parts))
 	for _, part := range plan.parts {
-		etag, ok := completed[part.partNumber]
+		state, ok := completed[part.partNumber]
 		if !ok {
-			return fmt.Errorf("multipart upload incomplete: part %d missing", part.partNumber)
+			return validationErrorf("multipart upload incomplete: part %d missing", part.partNumber)
 		}
-		parts = append(parts, completedPart{PartNumber: part.partNumber, ETag: etag})
+		parts = append(parts, completedPart{
+			PartNumber: part.partNumber,
+			ETag:       state.etag,
+			SizeBytes:  state.size,
+		})
 	}
-
+	req := &objectTransferCompleteRequest{UploadID: begin.UploadID, Parts: parts}
 	var resp objectTransferCompleteResponse
-	req := objectTransferCompleteRequest{
-		TransferID: begin.TransferID,
-		UploadID:   begin.UploadID,
-		Parts:      parts,
-	}
 	err := withRetry(ctx, 4, func(ctx context.Context) error {
 		return control.do(ctx, "/objects/complete", req, &resp)
 	})
 	if err != nil {
 		return fmt.Errorf("unable to publish upload checkpoint: %w", err)
 	}
-	if !resp.Accepted {
-		return fmt.Errorf("transfer control rejected completion: %s", resp.Error)
+	if !resp.Uploaded {
+		return validationErrorf("transfer control rejected completion")
 	}
 	return nil
 }
 
-// reconcileUploadCheckpoint re-uses parts already accepted by a previous run of
-// the same transfer, so an interrupted upload can resume. The checkpoint is
-// only trusted when it matches the current session exactly: multipart ETags
-// are scoped to a specific upload_id, and part boundaries only line up when
-// part_size is unchanged. Anything else starts over.
-func reconcileUploadCheckpoint(cfg *Configuration, begin *objectTransferBeginResponse, plan *uploadPlan) (map[int]string, error) {
-	completed := map[int]string{}
+// reconcileUploadCheckpoint merges the local checkpoint with the server's
+// completed_parts. A checkpoint that describes a different upload session,
+// bundle or part layout is discarded.
+func reconcileUploadCheckpoint(
+	cfg *Configuration,
+	identity string,
+	sourceSize int64,
+	sourceSHA string,
+	begin *objectTransferBeginResponse,
+	plan *uploadPlan,
+) (map[int]uploadPartState, error) {
+	completed := map[int]uploadPartState{}
+
 	raw, err := os.ReadFile(uploadCheckpointPath(cfg))
 	if err != nil {
-		if os.IsNotExist(err) {
-			return completed, nil
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("unable to read upload checkpoint: %w", err)
 		}
-		return nil, fmt.Errorf("unable to read upload checkpoint: %w", err)
-	}
-	var checkpoint struct {
-		SourceRevisionID string          `json:"source_revision_id"`
-		UploadID         string          `json:"upload_id"`
-		PartSize         int64           `json:"part_size"`
-		Parts            []completedPart `json:"completed_parts"`
-	}
-	if err := json.Unmarshal(raw, &checkpoint); err != nil {
-		return nil, fmt.Errorf("upload checkpoint invalid: %w", err)
-	}
-	if checkpoint.SourceRevisionID != cfg.SourceRevisionID ||
-		checkpoint.UploadID != begin.UploadID ||
-		checkpoint.PartSize != begin.PartSize {
-		// A checkpoint from a different snapshot, upload session, or part
-		// layout is meaningless; start over.
-		return completed, nil
-	}
-	for _, part := range checkpoint.Parts {
-		if part.ETag == "" {
-			continue
+	} else {
+		var checkpoint uploadCheckpoint
+		if err := json.Unmarshal(raw, &checkpoint); err != nil {
+			return nil, validationErrorf("upload checkpoint invalid")
 		}
-		// Ignore part numbers that no longer exist in the plan rather than
-		// carrying them into completion.
+		if checkpoint.Version == 1 &&
+			checkpoint.Identity == identity &&
+			checkpoint.SourceSize == sourceSize &&
+			checkpoint.SourceSHA256 == sourceSHA &&
+			checkpoint.PartSize == begin.PartSize {
+			for _, part := range checkpoint.Completed {
+				if part.Number < 1 || part.Number > len(plan.parts) {
+					continue
+				}
+				if part.ETag == "" {
+					continue
+				}
+				planned := plan.parts[part.Number-1]
+				if part.Offset != planned.offset || part.Size != planned.size {
+					// The recorded byte range does not describe the part
+					// we would upload, so it cannot be trusted.
+					continue
+				}
+				completed[part.Number] = uploadPartState{
+					number: part.Number,
+					offset: part.Offset,
+					size:   part.Size,
+					sha256: part.SHA256,
+					etag:   part.ETag,
+				}
+			}
+		}
+	}
+
+	// The server's view wins: it knows which parts really landed.
+	for _, part := range begin.CompletedParts {
 		if part.PartNumber < 1 || part.PartNumber > len(plan.parts) {
-			continue
+			return nil, validationErrorf("server multipart checkpoint invalid")
 		}
-		completed[part.PartNumber] = part.ETag
+		planned := plan.parts[part.PartNumber-1]
+		if part.SizeBytes != 0 && part.SizeBytes != planned.size {
+			return nil, validationErrorf("server multipart checkpoint invalid")
+		}
+		if part.ETag == "" {
+			return nil, validationErrorf("server multipart checkpoint invalid")
+		}
+		completed[part.PartNumber] = uploadPartState{
+			number: part.PartNumber,
+			offset: planned.offset,
+			size:   planned.size,
+			etag:   part.ETag,
+		}
 	}
 	return completed, nil
+}
+
+// writeUploadCheckpoint stores the official checkpoint shape.
+func writeUploadCheckpoint(
+	cfg *Configuration,
+	identity string,
+	sourceSize int64,
+	sourceSHA string,
+	begin *objectTransferBeginResponse,
+	plan *uploadPlan,
+	completed map[int]uploadPartState,
+	stream *tarStreamReader,
+) error {
+	// Stable ordering keeps the checkpoint diffable between attempts.
+	numbers := make([]int, 0, len(completed))
+	for number := range completed {
+		numbers = append(numbers, number)
+	}
+	sort.Ints(numbers)
+	parts := make([]uploadCheckpointPart, 0, len(numbers))
+	for _, number := range numbers {
+		state := completed[number]
+		sum := state.sha256
+		if sum == "" && stream != nil {
+			if computed, err := hashStreamRange(stream, state.offset, state.size); err == nil {
+				sum = computed
+			}
+		}
+		parts = append(parts, uploadCheckpointPart{
+			Number: state.number,
+			Offset: state.offset,
+			Size:   state.size,
+			SHA256: sum,
+			ETag:   state.etag,
+		})
+	}
+	payload, err := json.Marshal(uploadCheckpoint{
+		Version:      1,
+		Identity:     identity,
+		SourceSize:   sourceSize,
+		SourceSHA256: sourceSHA,
+		PartSize:     begin.PartSize,
+		Completed:    parts,
+	})
+	if err != nil {
+		return fmt.Errorf("unable to encode upload checkpoint: %w", err)
+	}
+	return writeAtomic(uploadCheckpointPath(cfg), payload)
+}
+
+// writeAtomic publishes a file through a temporary name so a crash can never
+// leave a half-written checkpoint behind.
+func writeAtomic(path string, payload []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		return fmt.Errorf("unable to create checkpoint: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("unable to publish checkpoint: %w", err)
+	}
+	return nil
+}
+
+// hashStreamRange returns the sha256 of a slice of the bundle.
+func hashStreamRange(stream *tarStreamReader, offset, size int64) (string, error) {
+	if size <= 0 {
+		return "", nil
+	}
+	buffer := make([]byte, size)
+	if err := readFullAt(stream, buffer, offset); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(buffer)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func uploadCheckpointPath(cfg *Configuration) string {

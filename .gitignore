@@ -20,3 +20,4 @@ native/session-transfer-client/mavis-session-transfer-client
 # Caches / logs
 .cache/
 *.log
+.yifang/

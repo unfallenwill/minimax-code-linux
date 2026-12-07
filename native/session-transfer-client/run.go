@@ -3,9 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -16,7 +19,7 @@ import (
 // When the host advertises relay.auth_refresh it keeps stdin open and expects
 // us to ask for refreshed credentials by emitting
 // {"type":"refresh_auth","generation":N}; the host answers on stdin with
-// {"type":"auth_headers","generation":N,"headers":{...}}. A single reader
+// {"type":"auth_headers","generation":N+1,"headers":{...}}. A single reader
 // goroutine owns stdin so refresh replies and the control plane never race.
 func run() error {
 	reader := bufio.NewReader(os.Stdin)
@@ -25,11 +28,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(cfg.DataDirectory, 0o700); err != nil {
-		return fmt.Errorf("unable to prepare upload checkpoint: %w", err)
+	if cfg.DataDirectory != "" {
+		if err := os.MkdirAll(cfg.DataDirectory, 0o700); err != nil {
+			return fmt.Errorf("unable to prepare upload checkpoint: %w", err)
+		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// The whole transfer runs under a 30 minute deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
 	// Ctrl-C / SIGTERM must cancel in-flight HTTP work rather than orphan it.
@@ -53,8 +59,12 @@ func run() error {
 	defer reporter.flush()
 
 	if cfg.Relay.AuthRefresh {
-		watch := startAuthRefreshListener(reader, control)
-		defer watch.close()
+		// The host keeps stdin open while it is willing to refresh our
+		// credentials; if it closes stdin we can no longer authenticate, so
+		// the transfer is cancelled instead of hanging.
+		auth := newAuthController(reader, os.Stdout, cancel)
+		control.refresh = auth
+		go auth.listen()
 	}
 
 	switch cfg.Direction {
@@ -130,35 +140,141 @@ func (p *progressReporter) flush() {
 	}
 }
 
-// authRefreshWatcher owns stdin while a transfer is running.
-type authRefreshWatcher struct {
-	once sync.Once
-	done chan struct{}
+// authController owns stdin while the transfer runs and answers the host's
+// credential refresh requests.
+//
+// Refreshes are single-flight: the host aborts a transfer when it sees two
+// refresh_auth messages with the same generation, so only one refresh may be
+// outstanding. A caller whose request used an older generation reuses the
+// headers of a refresh that already finished instead of asking again.
+type authController struct {
+	reader *bufio.Reader
+	out    io.Writer
+	cancel context.CancelFunc
+
+	mu        sync.Mutex
+	current   int
+	headers   map[string]string
+	inflight  chan struct{}
+	responses chan authHeadersMessage
 }
 
-func startAuthRefreshListener(reader *bufio.Reader, control *transferControlClient) *authRefreshWatcher {
-	watcher := &authRefreshWatcher{done: make(chan struct{})}
-	go func() {
-		defer close(watcher.done)
-		generation := 0
-		for {
-			line, err := readLine(reader)
-			if err != nil {
-				return
-			}
-			var msg authHeadersMessage
-			if jsonUnmarshal([]byte(line), &msg) != nil {
-				continue
-			}
-			if msg.Type != "auth_headers" || msg.Generation != generation {
-				continue
-			}
-			control.setHeaders(msg.Headers)
+func newAuthController(reader *bufio.Reader, out io.Writer, cancel context.CancelFunc) *authController {
+	return &authController{
+		reader:    reader,
+		out:       out,
+		cancel:    cancel,
+		responses: make(chan authHeadersMessage, 8),
+	}
+}
+
+// listen reads the host's answers until stdin reaches EOF.
+func (a *authController) listen() {
+	for {
+		line, err := readLine(a.reader)
+		if err != nil {
+			// stdin is closed: the host can no longer refresh our
+			// credentials, so the transfer cannot succeed.
+			a.cancel()
+			return
 		}
-	}()
-	return watcher
+		var msg authHeadersMessage
+		if json.Unmarshal([]byte(line), &msg) != nil {
+			continue
+		}
+		if msg.Type != "auth_headers" {
+			continue
+		}
+		a.mu.Lock()
+		expected := a.current + 1
+		a.mu.Unlock()
+		if msg.Generation != expected {
+			// The host rejects a refresh_auth whose generation is not the
+			// current one, so stale answers are dropped.
+			continue
+		}
+		select {
+		case a.responses <- msg:
+		default:
+		}
+	}
 }
 
-func (w *authRefreshWatcher) close() {
-	w.once.Do(func() { close(w.done) })
+// refresh returns credentials that are newer than the generation the caller
+// used. Only one refresh is ever in flight.
+func (a *authController) refresh(ctx context.Context, used int) (map[string]string, int, error) {
+	for {
+		a.mu.Lock()
+		if a.current > used {
+			// A refresh already finished for a newer generation: reuse its
+			// headers instead of asking the host again.
+			headers := a.headers
+			generation := a.current
+			a.mu.Unlock()
+			return headers, generation, nil
+		}
+		if a.inflight == nil {
+			done := make(chan struct{})
+			a.inflight = done
+			a.mu.Unlock()
+
+			headers, generation, err := a.performRefresh(ctx, used)
+
+			a.mu.Lock()
+			a.inflight = nil
+			if err == nil {
+				a.current = generation
+				a.headers = headers
+			}
+			a.mu.Unlock()
+			close(done)
+			return headers, generation, err
+		}
+		done := a.inflight
+		a.mu.Unlock()
+
+		select {
+		case <-done:
+			// The other refresh finished; look at the state again.
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case <-time.After(30 * time.Second):
+			return nil, 0, retryableErrorf("auth refresh timed out")
+		}
+	}
+}
+
+// performRefresh asks the host for fresh credentials and waits for the answer.
+func (a *authController) performRefresh(ctx context.Context, used int) (map[string]string, int, error) {
+	writeJSONLine(a.out, refreshAuthMessage{Type: "refresh_auth", Generation: used})
+
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case msg := <-a.responses:
+			if msg.Generation != used+1 {
+				continue
+			}
+			if !hasBearerAuthorization(msg.Headers) {
+				return nil, 0, retryableErrorf("auth refresh headers invalid")
+			}
+			return msg.Headers, msg.Generation, nil
+		case <-timer.C:
+			return nil, 0, retryableErrorf("auth refresh timed out")
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+}
+
+// hasBearerAuthorization reports whether the refreshed headers carry a bearer
+// token, which the official requires.
+func hasBearerAuthorization(headers map[string]string) bool {
+	for key, value := range headers {
+		if strings.EqualFold(strings.TrimSpace(key), "authorization") {
+			return strings.HasPrefix(strings.TrimSpace(value), "Bearer ")
+		}
+	}
+	return false
 }

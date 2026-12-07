@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,49 +15,68 @@ import (
 	"time"
 )
 
-// transferControlClient speaks the relay "control plane" discovered from the
-// darwin binary:
+// Control plane
+// -------------
+// The official client speaks five JSON endpoints:
 //
-//	POST {endpoint}/objects/begin            -> {upload_id, part_size, part_count, ...}
-//	POST {endpoint}/objects/sign             -> signed upload/download URLs per part
-//	POST {endpoint}/objects/complete         -> finalises an upload
-//	POST {endpoint}/objects/downloads        -> the download plan (files + urls)
+//	POST {endpoint}/objects/begin            -> upload_id, part_size, completed_parts, uploaded
+//	POST {endpoint}/objects/sign             -> signed URLs for the pending parts
+//	POST {endpoint}/objects/complete         -> finalises an upload (uploaded == true)
+//	POST {endpoint}/objects/downloads        -> the download plan
 //	POST {endpoint}/objects/download-complete -> acknowledges a finished download
 //
-// Control requests carry the host-supplied headers plus a bearer access token.
-type transferControlClient struct {
-	endpoint    string
-	headers     map[string]string
-	accessToken string
-	http        *http.Client
+// Every request body carries transfer_id, access_token and side (always 1).
+// The transfer id is derived from the endpoint URL, the access token is the
+// ticket the host handed us, and the HTTP headers are exactly the ones the
+// host supplied in relay.headers.
 
-	// headerMu guards headers, which the auth-refresh callback may replace
-	// while requests are in flight.
-	headerMu sync.RWMutex
+const (
+	controlSide   = 1
+	controlFormat = "tar-v1"
+)
+
+// ControlRequest carries the three fields every control body has.
+type ControlRequest struct {
+	TransferID  string `json:"transfer_id"`
+	AccessToken string `json:"access_token"`
+	Side        int    `json:"side"`
 }
 
+func (r *ControlRequest) setControl(v ControlRequest) { *r = v }
+
+// controlRequestCarrier is implemented by every control request struct.
+type controlRequestCarrier interface{ setControl(ControlRequest) }
+
 type objectTransferBeginRequest struct {
-	Direction        string         `json:"direction"`
-	RemoteRoot       string         `json:"remote_root"`
+	ControlRequest
+	Format           string         `json:"format"`
+	SizeBytes        int64          `json:"size_bytes"`
+	SHA256           string         `json:"sha256"`
+	Files            []SnapshotFile `json:"files"`
+	ManifestHash     string         `json:"manifest_hash"`
 	SourceRevisionID string         `json:"source_revision_id"`
-	ManifestHash     string         `json:"manifest_hash,omitempty"`
-	Files            []SnapshotFile `json:"files,omitempty"`
 }
 
 type objectTransferBeginResponse struct {
-	TransferID      string `json:"transfer_id"`
-	UploadID        string `json:"upload_id"`
-	PartSize        int64  `json:"part_size"`
-	PartCount       int    `json:"part_count"`
-	Identity        string `json:"identity"`
-	BaseRevisionID  string `json:"base_revision_id,omitempty"`
-	CloudRevisionID string `json:"cloud_revision_id,omitempty"`
+	UploadID       string                `json:"upload_id"`
+	PartSize       int64                 `json:"part_size"`
+	MaxConcurrency int                   `json:"max_concurrency"`
+	CompletedParts []serverCompletedPart `json:"completed_parts"`
+	Uploaded       bool                  `json:"uploaded"`
+	ExpiresAt      int64                 `json:"expires_at"`
+	PartCount      int                   `json:"part_count"`
+}
+
+type serverCompletedPart struct {
+	PartNumber int    `json:"part_number"`
+	ETag       string `json:"etag"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
 }
 
 type objectTransferSignRequest struct {
-	TransferID  string `json:"transfer_id"`
-	UploadID    string `json:"upload_id,omitempty"`
-	PartNumbers []int  `json:"part_numbers,omitempty"`
+	ControlRequest
+	UploadID    string `json:"upload_id"`
+	PartNumbers []int  `json:"part_numbers"`
 }
 
 type objectTransferSignResponse struct {
@@ -66,23 +87,76 @@ type objectTransferSignedPart struct {
 	PartNumber int               `json:"part_number"`
 	URL        string            `json:"url"`
 	Headers    map[string]string `json:"headers,omitempty"`
+	ExpiresAt  int64             `json:"expires_at,omitempty"`
+	SizeBytes  int64             `json:"size_bytes,omitempty"`
 }
 
 type objectTransferCompleteRequest struct {
-	TransferID string          `json:"transfer_id"`
-	UploadID   string          `json:"upload_id"`
-	Parts      []completedPart `json:"parts"`
+	ControlRequest
+	UploadID string          `json:"upload_id"`
+	Parts    []completedPart `json:"parts"`
 }
 
 type completedPart struct {
 	PartNumber int    `json:"part_number"`
 	ETag       string `json:"etag"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
 }
 
 type objectTransferCompleteResponse struct {
-	Accepted        bool   `json:"accepted"`
-	CloudRevisionID string `json:"cloud_revision_id,omitempty"`
-	Error           string `json:"error,omitempty"`
+	Uploaded bool `json:"uploaded"`
+}
+
+type objectTransferDownloadsRequest struct {
+	ControlRequest
+}
+
+type objectTransferDownloadsResponse struct {
+	Files            []objectTransferDownloadFile `json:"files"`
+	PlanHash         string                       `json:"plan_hash"`
+	ExpiresAt        int64                        `json:"expires_at"`
+	SourceRevisionID string                       `json:"source_revision_id"`
+	BaseRevisionID   string                       `json:"base_revision_id"`
+	CloudRevisionID  string                       `json:"cloud_revision_id"`
+}
+
+type objectTransferDownloadFile struct {
+	RelativePath string            `json:"relative_path"`
+	Kind         string            `json:"kind"`
+	SHA256       string            `json:"sha256"`
+	SizeBytes    int64             `json:"size_bytes"`
+	Sensitive    bool              `json:"sensitive"`
+	URL          string            `json:"url,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	ExpiresAt    int64             `json:"expires_at,omitempty"`
+}
+
+type objectTransferDownloadCompleteRequest struct {
+	ControlRequest
+	PlanHash            string `json:"plan_hash"`
+	VerifiedFilesDigest string `json:"verified_files_digest"`
+}
+
+type objectTransferDownloadCompleteResponse struct {
+	Accepted bool `json:"accepted"`
+}
+
+// transferControlClient speaks the relay control plane.
+type transferControlClient struct {
+	endpoint    string
+	transferID  string
+	accessToken string
+	http        *http.Client
+
+	// refresh is set when the host advertised relay.auth_refresh; it owns
+	// stdin and answers 401s with fresh credentials.
+	refresh *authController
+
+	// headerMu guards headers and generation, which the auth-refresh path may
+	// replace while requests are in flight.
+	headerMu   sync.RWMutex
+	headers    map[string]string
+	generation int
 }
 
 func newTransferControlClient(cfg *Configuration) (*transferControlClient, error) {
@@ -90,19 +164,25 @@ func newTransferControlClient(cfg *Configuration) (*transferControlClient, error
 	if err != nil {
 		return nil, err
 	}
-	headers := make(map[string]string, len(cfg.Relay.Headers))
-	for k, v := range cfg.Relay.Headers {
-		headers[k] = v
+	transferID, err := parseTransferID(endpoint)
+	if err != nil {
+		return nil, err
 	}
 	return &transferControlClient{
 		endpoint:    endpoint,
-		headers:     headers,
+		transferID:  transferID,
 		accessToken: cfg.Relay.AccessToken,
+		headers:     copyHeaders(cfg.Relay.Headers),
 		http: &http.Client{
 			Timeout: 60 * time.Second,
 			Transport: &http.Transport{
+				DialContext: (&net.Dialer{
+					Timeout:   15 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				IdleConnTimeout:     30 * time.Second,
+				TLSHandshakeTimeout: 5 * time.Second,
 				MaxIdleConnsPerHost: 8,
-				IdleConnTimeout:     90 * time.Second,
 			},
 		},
 	}, nil
@@ -121,31 +201,112 @@ func normaliseEndpoint(raw string) (string, error) {
 	return strings.TrimRight(raw, "/"), nil
 }
 
-// setHeaders replaces the credential headers (used by the auth-refresh path).
-func (c *transferControlClient) setHeaders(headers map[string]string) {
-	c.headerMu.Lock()
-	defer c.headerMu.Unlock()
-	c.headers = make(map[string]string, len(headers))
-	for k, v := range headers {
-		c.headers[k] = v
+// parseTransferID extracts the transfer id from the endpoint URL: the path
+// must contain "/session-transfer/" followed by 1..128 characters of
+// [A-Za-z0-9_-] up to the next "/".
+func parseTransferID(endpoint string) (string, error) {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return "", fmt.Errorf("transfer control endpoint invalid: %w", err)
 	}
+	const marker = "/session-transfer/"
+	idx := strings.Index(parsed.Path, marker)
+	if idx < 0 {
+		return "", validationErrorf("transfer id missing from endpoint")
+	}
+	rest := parsed.Path[idx+len(marker):]
+	id := rest
+	if slash := strings.Index(rest, "/"); slash >= 0 {
+		id = rest[:slash]
+	}
+	if len(id) < 1 || len(id) > 128 {
+		return "", validationErrorf("transfer id invalid")
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		case c == '_' || c == '-':
+		default:
+			return "", validationErrorf("transfer id invalid")
+		}
+	}
+	return id, nil
 }
 
-func (c *transferControlClient) snapshotHeaders() map[string]string {
-	c.headerMu.RLock()
-	defer c.headerMu.RUnlock()
-	out := make(map[string]string, len(c.headers)+1)
-	for k, v := range c.headers {
+func copyHeaders(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
 		out[k] = v
-	}
-	if c.accessToken != "" {
-		out["Authorization"] = "Bearer " + c.accessToken
 	}
 	return out
 }
 
-// do performs one control-plane request and decodes the JSON response.
+// setHeaders replaces the credential headers (used by the auth-refresh path).
+func (c *transferControlClient) setHeaders(headers map[string]string, generation int) {
+	c.headerMu.Lock()
+	defer c.headerMu.Unlock()
+	c.headers = copyHeaders(headers)
+	c.generation = generation
+}
+
+// headerGeneration is the generation of the credentials in use.
+func (c *transferControlClient) headerGeneration() int {
+	c.headerMu.RLock()
+	defer c.headerMu.RUnlock()
+	return c.generation
+}
+
+// snapshotHeaders returns a copy of the host-supplied headers.
+func (c *transferControlClient) snapshotHeaders() map[string]string {
+	c.headerMu.RLock()
+	defer c.headerMu.RUnlock()
+	return copyHeaders(c.headers)
+}
+
+// do performs one control-plane request. A 401 is retried once with refreshed
+// credentials when the host advertised relay.auth_refresh.
 func (c *transferControlClient) do(ctx context.Context, path string, req, resp any) error {
+	// The generation this request goes out with: a refresh that lands while it
+	// is in flight must not make us ask the host a second time.
+	used := c.headerGeneration()
+	err := c.doOnce(ctx, path, req, resp)
+	if err == nil {
+		return nil
+	}
+	var ce *controlError
+	if !errors.As(err, &ce) || ce.status != http.StatusUnauthorized || c.refresh == nil {
+		return err
+	}
+	headers, generation, refreshErr := c.refresh.refresh(ctx, used)
+	if refreshErr != nil {
+		return refreshErr
+	}
+	c.setHeaders(headers, generation)
+	if retryErr := c.doOnce(ctx, path, req, resp); retryErr != nil {
+		var ce2 *controlError
+		if errors.As(retryErr, &ce2) && ce2.status == http.StatusUnauthorized {
+			// The refreshed credentials were rejected too. The official
+			// reports this as retryable: the host may hand us working
+			// credentials on the next attempt.
+			return markRetryable(&controlError{status: ce2.status, body: "transfer control authorization rejected"})
+		}
+		return retryErr
+	}
+	return nil
+}
+
+// doOnce performs a single control-plane request and decodes the JSON response.
+func (c *transferControlClient) doOnce(ctx context.Context, path string, req, resp any) error {
+	if carrier, ok := req.(controlRequestCarrier); ok {
+		carrier.setControl(ControlRequest{
+			TransferID:  c.transferID,
+			AccessToken: c.accessToken,
+			Side:        controlSide,
+		})
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("transfer control request encoding failed: %w", err)
@@ -157,18 +318,22 @@ func (c *transferControlClient) do(ctx context.Context, path string, req, resp a
 	for k, v := range c.snapshotHeaders() {
 		httpReq.Header.Set(k, v)
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
+	if httpReq.Header.Get("Content-Type") == "" {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	if httpReq.Header.Get("Accept") == "" {
+		httpReq.Header.Set("Accept", "application/json")
+	}
 
 	httpResp, err := c.http.Do(httpReq)
 	if err != nil {
-		return retryableError("transfer control request failed: %w", err)
+		return markRetryable(fmt.Errorf("transfer control request failed: %w", err))
 	}
 	defer httpResp.Body.Close()
 
 	payload, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return retryableError("transfer control request failed: %w", err)
+		return markRetryable(fmt.Errorf("transfer control request failed: %w", err))
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		return &controlError{status: httpResp.StatusCode, body: trimForError(payload)}
@@ -177,12 +342,12 @@ func (c *transferControlClient) do(ctx context.Context, path string, req, resp a
 		return nil
 	}
 	if err := json.Unmarshal(payload, resp); err != nil {
-		return fmt.Errorf("transfer control response is invalid: %w", err)
+		return markRetryable(fmt.Errorf("transfer control response is invalid: %w", err))
 	}
 	return nil
 }
 
-// controlError distinguishes relay-side rejections (non-retryable as a rule)
+// controlError distinguishes relay-side rejections (not retryable as a rule)
 // from transport hiccups, which the caller retries.
 type controlError struct {
 	status int
@@ -193,12 +358,36 @@ func (e *controlError) Error() string {
 	return fmt.Sprintf("transfer control HTTP %d: %s", e.status, e.body)
 }
 
+// retryable reports whether another attempt can help.
 func (e *controlError) retryable() bool {
-	// 408/429 and all 5xx are worth another attempt; other 4xx mean the
-	// ticket or request is wrong and retrying cannot help.
-	return e.status == http.StatusRequestTimeout ||
-		e.status == http.StatusTooManyRequests ||
-		e.status >= 500
+	switch e.status {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	}
+	return e.status >= 500
+}
+
+// signedObjectError is a failure of a signed (pre-signed URL) object request.
+type signedObjectError struct {
+	status int
+	body   string
+}
+
+func (e *signedObjectError) Error() string {
+	return fmt.Sprintf("OSS object HTTP %d: %s", e.status, e.body)
+}
+
+// retryable mirrors the official's rules for object-store responses.
+func (e *signedObjectError) retryable() bool {
+	if e.status == http.StatusForbidden &&
+		(e.body == "ExpiredToken" || e.body == "RequestTimeTooSkewed") {
+		return true
+	}
+	switch e.status {
+	case http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	}
+	return e.status >= 500
 }
 
 func trimForError(b []byte) string {
@@ -208,35 +397,6 @@ func trimForError(b []byte) string {
 		return s[:limit] + "..."
 	}
 	return s
-}
-
-func isRetryableError(err error) bool {
-	var ce *controlError
-	if errorsAs(err, &ce) {
-		return ce.retryable()
-	}
-	return false
-}
-
-// errorsAs is a tiny stand-in for errors.As to keep the import list short.
-func errorsAs(err error, target **controlError) bool {
-	for err != nil {
-		if ce, ok := err.(*controlError); ok {
-			*target = ce
-			return true
-		}
-		u, ok := err.(interface{ Unwrap() error })
-		if !ok {
-			return false
-		}
-		err = u.Unwrap()
-	}
-	return false
-}
-
-// retryableError wraps a transport failure so the run loop retries it.
-func retryableError(format string, args ...any) error {
-	return fmt.Errorf(format, args...)
 }
 
 // withRetry runs fn, retrying transport/5xx failures with a short backoff.

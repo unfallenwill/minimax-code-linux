@@ -22,7 +22,7 @@ func main() {
 		// by hand. Always terminate with a non-zero code: the host treats
 		// a non-zero exit as a failed transfer.
 		fmt.Fprintf(errWriter(), "session-transfer: %v\n", err)
-		emitResult(false, false)
+		emitResult(false, isRetryableError(err))
 		os.Exit(1)
 	}
 	emitResult(true, false)
