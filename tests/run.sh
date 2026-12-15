@@ -162,6 +162,12 @@ case_pipeline_success() {
                                     || { echo "patch_linux did not rewrite package name" >&2; return 1; }
   grep -q 'isPackaged' "$app/resources/app/dist/main/index.js" \
                                     || { echo "patch_linux did not patch main entry" >&2; return 1; }
+  grep -q 'Object.defineProperty(require("electron").app, "isPackaged"' \
+          "$app/resources/app/dist/main/bundle/index.cjs" \
+                                    || { echo "patch_linux did not pin isPackaged in bundle entry" >&2; return 1; }
+  grep -q 'Boolean(electronApp?.getAppPath?.().includes("app.asar"))' \
+          "$app/resources/app/dist/main/bundle/index.cjs" \
+                                    || { echo "patch_linux did not patch bundled shouldUseDevNativeSqlite" >&2; return 1; }
   [ -f "$app/resources/resources/pptx-core/runtime.json" ] \
                                     || { echo "runtime resources not staged" >&2; return 1; }
   [ ! -e "$app/old-install.marker" ] || { echo "old install not replaced" >&2; return 1; }

@@ -126,6 +126,29 @@ patchFile("dist/main/index.js", [
    /Object\.defineProperty\(require\("electron"\)\.app, "isPackaged"/],
 ]);
 
+// 5b) package.json "main" runs dist/main/bundle/index.cjs, NOT dist/main/index.js:
+//     the bundle is built separately from the unbundled tree, so the pin above
+//     (and the shouldUseDevNativeSqlite patch in #6) never executes unless the
+//     same edits are applied to the bundle. Without the pin, resources/app/
+//     reports isPackaged === false, the handshake calls the missing dev helper
+//     scripts/prompt-config-key-package.cjs, and startup fails with
+//     "utility runtime initialization handshake failed". Prepend the pin before
+//     any module-load-time read of app.isPackaged (the bundle reads it while
+//     initialising its first modules).
+patchFile("dist/main/bundle/index.cjs", [
+  ["force app.isPackaged = true in the bundled entry point",
+   /^/,
+   () =>
+     '// Linux (unofficial build): this bundle is the real package.json#main\n' +
+     '// entry; Electron reports isPackaged === false for a stock Electron\n' +
+     '// binary + external resources tree, which would send startup down the\n' +
+     '// macOS-dev-only branches (missing prompt-config-key helper, mcode-tools\n' +
+     '// dev-resource helper, from-source better-sqlite3 rebuild). Pin the flag\n' +
+     '// before any module reads it.\n' +
+     'Object.defineProperty(require("electron").app, "isPackaged", { value: true, configurable: true });\n',
+   /Object\.defineProperty\(require\("electron"\)\.app, "isPackaged"/],
+]);
+
 // 6) shouldUseDevNativeSqlite also fires inside the UtilityRuntime child
 //    process, which patch #5 cannot reach. That process runs with
 //    ELECTRON_RUN_AS_NODE=1, so `require('electron')` resolves to the module
@@ -153,6 +176,26 @@ patchFile("dist/main/modules/local-runtime/native-sqlite-env.js", [
      indent + "// package does not ship. better-sqlite3 is already installed for\n" +
      indent + "// Electron/linux by install.sh, so only a real app.asar counts.\n" +
      indent + "return Boolean(electronApp?.getAppPath?.().includes('app.asar'));"],
+]);
+
+// 6b) The same predicate is inlined into the bundle entry that actually runs.
+//     The unbundled module patched in #6 is dead code while package.json#main
+//     points at dist/main/bundle/index.cjs.
+patchFile("dist/main/bundle/index.cjs", [
+  ["shouldUseDevNativeSqlite: only an app.asar app path is a packaged build (bundled copy)",
+   /function shouldUseDevNativeSqlite\(entryPoint, electronApp\) \{\n(\s*)if \(entryPoint\.kind === "typescript"\) return true;\n\s*if \(electronApp\.isPackaged === false\) return true;\n\s*return !electronApp\.getAppPath\(\)\.includes\("app\.asar"\);\n\}/,
+   (m, indent) =>
+     "function shouldUseDevNativeSqlite(entryPoint, electronApp) {\n" +
+     indent + 'if (entryPoint.kind === "typescript") return true;\n' +
+     indent + "// Linux (unofficial build): this package ships resources/app/ as an\n" +
+     indent + "// unpacked directory, and the UtilityRuntime child cannot read\n" +
+     indent + "// electron.app at all (ELECTRON_RUN_AS_NODE makes require('electron')\n" +
+     indent + "// return a path string). Both cases made us attempt a from-source\n" +
+     indent + "// better-sqlite3 rebuild that needs prebuild-install, which this\n" +
+     indent + "// package does not ship. better-sqlite3 is already installed for\n" +
+     indent + "// Electron/linux by install.sh, so only a real app.asar counts.\n" +
+     indent + 'return Boolean(electronApp?.getAppPath?.().includes("app.asar"));\n}',
+   /return Boolean\(electronApp\?\.getAppPath\?\.\(\)\.includes\("app\.asar"\)\);/],
 ]);
 
 // 7) computer-use (Cua Driver) platform gates.
