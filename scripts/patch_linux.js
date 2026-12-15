@@ -126,6 +126,21 @@ patchFile("dist/main/index.js", [
    /Object\.defineProperty\(require\("electron"\)\.app, "isPackaged"/],
 ]);
 
+// 3.1.27 starts this self-contained bundle. It never imports the patched
+// index.js above. Set the flag before any module reads it, or runtime-init
+// tries to load the absent development prompt-config helper before postMessage.
+// SQLite also tests for an app.asar path independently of isPackaged. The
+// compiled Linux app already has the Electron build of better-sqlite3.
+patchFile("dist/main/bundle/index.cjs", [
+  ["use packaged resources before initializing the main bundle",
+   /^const __mavisModule = require\("node:module"\);/m,
+   'Object.defineProperty(require("electron").app, "isPackaged", { value: true, configurable: true });\n$&',
+   /Object\.defineProperty\(require\("electron"\)\.app, "isPackaged"/],
+  ["skip development SQLite rebuild for the compiled Linux bundle",
+   /function shouldUseDevNativeSqlite\(entryPoint, electronApp\) \{\s*if \(entryPoint\.kind === "typescript"\) return true;\s*if \(electronApp\.isPackaged === false\) return true;\s*return !electronApp\.getAppPath\(\)\.includes\("app\.asar"\);\s*\}/,
+   'function shouldUseDevNativeSqlite(entryPoint, electronApp) {\n  return entryPoint.kind === "typescript";\n}'],
+]);
+
 // 6) shouldUseDevNativeSqlite also fires inside the UtilityRuntime child
 //    process, which patch #5 cannot reach. That process runs with
 //    ELECTRON_RUN_AS_NODE=1, so `require('electron')` resolves to the module

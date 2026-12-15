@@ -180,6 +180,34 @@ case_pipeline_success() {
 }
 run_case "2  pipeline publishes staged build, replacing old install" case_pipeline_success
 
+case_bundled_runtime() {
+  local app="$SBOX/bundled-app" entry="dist/main/bundle/index.cjs"
+  mkdir -p "$app/dist/main/bundle" || return 1
+  cat > "$app/$entry" <<'JS'
+const __mavisModule = require("node:module");
+const app = require("electron").app;
+if (!app.isPackaged) throw Error("missing development prompt helper");
+function shouldUseDevNativeSqlite(entryPoint, electronApp) {
+  if (entryPoint.kind === "typescript") return true;
+  if (electronApp.isPackaged === false) return true;
+  return !electronApp.getAppPath().includes("app.asar");
+}
+if (shouldUseDevNativeSqlite({ kind: "compiled" }, app)) throw Error("unexpected rebuild");
+JS
+  node scripts/patch_linux.js "$app" 2>"$SBOX/bundle.log" || return 1
+  cp "$app/$entry" "$SBOX/once.cjs" || return 1
+  node scripts/patch_linux.js "$app" 2>>"$SBOX/bundle.log" || return 1
+  cmp "$app/$entry" "$SBOX/once.cjs" || return 1
+  node - "$app/$entry" <<'JS'
+const electron = { app: { isPackaged: false, getAppPath: () => "/opt/minimax-code/resources/app" } };
+const source = require("node:fs").readFileSync(process.argv[2], "utf8");
+require("node:vm").runInNewContext(source, {
+  require: id => id === "electron" ? electron : require(id),
+});
+JS
+}
+run_case "2a bundled runtime uses packaged resources and prebuilt SQLite on repeat patch" case_bundled_runtime
+
 # ============================================================================
 # Group 3: mid-build failure keeps the old installation intact
 # ============================================================================
