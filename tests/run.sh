@@ -24,8 +24,15 @@
 #      downloaded; a valid one is reused without any network call.
 #   7. The split native modules (lib_native_strip.sh / _pkgs.sh / _build.sh)
 #      expose the API install.sh expects, and the strip/stub stage keeps its
-#      behaviour on a synthetic node_modules tree.
-#   8. The test run itself does not dirty the repository (git status snapshot).
+#      behaviour on a synthetic node_modules tree; the generic darwin/win32
+#      sweep (node_modules + resources/resources), the extended
+#      missing-platform-package sweep (unscoped packages, nested prebuilds,
+#      runtime resources), the @ubjs/node installer and the degradation
+#      bookkeeping (build-info.json + critical-feature gate).
+#   8. patch_linux.js: every required patch applies to the 3.1.27 bundle layout,
+#      re-runs are idempotent, and a missing file or a drifted pattern fails the
+#      build instead of shipping an unpatched app.
+#   9. The test run itself does not dirty the repository (git status snapshot).
 set -u
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
@@ -160,10 +167,22 @@ case_pipeline_success() {
                                     || { echo "wrong electron version" >&2; return 1; }
   grep -q '"minimax-code"' "$app/resources/app/package.json" \
                                     || { echo "patch_linux did not rewrite package name" >&2; return 1; }
-  grep -q 'isPackaged' "$app/resources/app/dist/main/index.js" \
-                                    || { echo "patch_linux did not patch main entry" >&2; return 1; }
+  # The main entry is package.json#main, i.e. the bundle - not dist/main/index.js.
+  local main_entry
+  main_entry="$(node -e 'console.log(require(process.argv[1]).main)' "$app/resources/app/package.json")"
+  [ "$main_entry" = "dist/main/bundle/index.cjs" ] \
+                                    || { echo "unexpected main entry: $main_entry" >&2; return 1; }
+  grep -q '__mmxLinuxElectron.app, "isPackaged"' "$app/resources/app/$main_entry" \
+                                    || { echo "patch_linux did not patch the main entry" >&2; return 1; }
+  grep -q 'setContextMenu(createContextMenu())' "$app/resources/app/$main_entry" \
+                                    || { echo "patch_linux did not register the tray menu" >&2; return 1; }
+  [ "$(grep -c 'resizable: true' "$app/resources/app/$main_entry")" -eq 2 ] \
+                                    || { echo "patch_linux did not make login/onboarding resizable" >&2; return 1; }
   [ -f "$app/resources/resources/pptx-core/runtime.json" ] \
                                     || { echo "runtime resources not staged" >&2; return 1; }
+  node -e 'const j = require(process.argv[1]); if (!Array.isArray(j.degraded_features)) process.exit(1)' \
+      "$app/build-info.json" \
+                                    || { echo "build-info.json has no degraded_features array" >&2; return 1; }
   [ ! -e "$app/old-install.marker" ] || { echo "old install not replaced" >&2; return 1; }
   # no staging / backup leftovers in the output parent
   if find "$SBOX/out" -maxdepth 1 \( -name '.minimax-code-staging.*' -o -name '.mmx-publish-old.*' \) \
@@ -180,21 +199,26 @@ case_pipeline_success() {
 }
 run_case "2  pipeline publishes staged build, replacing old install" case_pipeline_success
 
+# The same bundle shape the fake asar serves, written into a temp app dir.
+bundle_fixture() {
+  node -e 'process.stdout.write(require(process.argv[1]).BUNDLE)' \
+    "$ROOT/tests/fixtures/fake_asar/index.js"
+}
+
+write_bundle_app() { # write_bundle_app <app-dir>
+  local app="$1"
+  mkdir -p "$app/dist/main/bundle" || return 1
+  printf '{"name":"@mmx-agent/electron","version":"9.9.9-test","main":"dist/main/bundle/index.cjs"}\n' \
+    > "$app/package.json" || return 1
+  bundle_fixture > "$app/dist/main/bundle/index.cjs" || return 1
+}
+
 case_bundled_runtime() {
   local app="$SBOX/bundled-app" entry="dist/main/bundle/index.cjs"
-  mkdir -p "$app/dist/main/bundle" || return 1
-  cat > "$app/$entry" <<'JS'
-const __mavisModule = require("node:module");
-const app = require("electron").app;
-if (!app.isPackaged) throw Error("missing development prompt helper");
-function shouldUseDevNativeSqlite(entryPoint, electronApp) {
-  if (entryPoint.kind === "typescript") return true;
-  if (electronApp.isPackaged === false) return true;
-  return !electronApp.getAppPath().includes("app.asar");
-}
-if (shouldUseDevNativeSqlite({ kind: "compiled" }, app)) throw Error("unexpected rebuild");
-JS
-  node scripts/patch_linux.js "$app" 2>"$SBOX/bundle.log" || return 1
+  write_bundle_app "$app" || return 1
+  printf 'if (shouldUseDevNativeSqlite({ kind: "compiled" }, require("electron").app)) throw Error("unexpected rebuild");\n' \
+    >> "$app/$entry" || return 1
+  node scripts/patch_linux.js "$app" 2>"$SBOX/bundle.log" || { cat "$SBOX/bundle.log" >&2; return 1; }
   cp "$app/$entry" "$SBOX/once.cjs" || return 1
   node scripts/patch_linux.js "$app" 2>>"$SBOX/bundle.log" || return 1
   cmp "$app/$entry" "$SBOX/once.cjs" || return 1
@@ -204,9 +228,64 @@ const source = require("node:fs").readFileSync(process.argv[2], "utf8");
 require("node:vm").runInNewContext(source, {
   require: id => id === "electron" ? electron : require(id),
 });
+if (!electron.app.isPackaged) throw Error("isPackaged was not forced");
 JS
 }
 run_case "2a bundled runtime uses packaged resources and prebuilt SQLite on repeat patch" case_bundled_runtime
+
+case_is_packaged_guard() {
+  local app="$SBOX/guard-app" entry="dist/main/bundle/index.cjs"
+  write_bundle_app "$app" || return 1
+  node scripts/patch_linux.js "$app" 2>"$SBOX/guard.log" || return 1
+  # ELECTRON_RUN_AS_NODE: require("electron") is a path string and electron.app
+  # is undefined, so loading the patched bundle must not throw.
+  node - "$app/$entry" <<'JS'
+const source = require("node:fs").readFileSync(process.argv[2], "utf8");
+require("node:vm").runInNewContext(source, {
+  require: id => id === "electron" ? "/opt/minimax-code/electron" : require(id),
+});
+JS
+}
+run_case "2a2 isPackaged patch is safe under ELECTRON_RUN_AS_NODE" case_is_packaged_guard
+
+case_required_patches() {
+  local app="$SBOX/patch-app" b
+  write_bundle_app "$app" || return 1
+  b="$app/dist/main/bundle/index.cjs"
+  node scripts/patch_linux.js "$app" 2>"$SBOX/patch.log" || { cat "$SBOX/patch.log" >&2; return 1; }
+  cp -r "$app" "$SBOX/patch-once" || return 1
+  node scripts/patch_linux.js "$app" 2>>"$SBOX/patch.log" || return 1
+  diff -r "$app" "$SBOX/patch-once" || return 1
+  grep -q '"name": "minimax-code"' "$app/package.json" || { echo "package name not rewritten" >&2; return 1; }
+  grep -q '__mmxLinuxElectron.app, "isPackaged"' "$b" || { echo "isPackaged guard missing" >&2; return 1; }
+  grep -q 'setContextMenu(createContextMenu())' "$b" || { echo "tray menu not registered" >&2; return 1; }
+  ! grep -q 'setContextMenu(null)' "$b" || { echo "tray still calls setContextMenu(null)" >&2; return 1; }
+  [ "$(grep -c 'resizable: true' "$b")" -eq 2 ] || { echo "expected exactly two resizable windows" >&2; return 1; }
+  grep -q 'function createCaptureWindow() { return { resizable: false }; }' "$b" \
+    || { echo "an unrelated fixed-size window was modified" >&2; return 1; }
+  return 0
+}
+run_case "2b every required patch applies to the bundle and is idempotent" case_required_patches
+
+case_required_patch_failure() {
+  local app="$SBOX/patch-fail" app2="$SBOX/patch-fail2"
+  write_bundle_app "$app" || return 1
+  # Upstream drift: the tray call disappears -> the build must fail, not ship.
+  sed -i 's/t\.setContextMenu(null);//' "$app/dist/main/bundle/index.cjs"
+  if node scripts/patch_linux.js "$app" >"$SBOX/patch-fail.log" 2>&1; then
+    echo "patch_linux succeeded although a required pattern was missing" >&2; return 1
+  fi
+  grep -q 'pattern not found' "$SBOX/patch-fail.log" \
+    || { echo "wrong failure reason" >&2; cat "$SBOX/patch-fail.log" >&2; return 1; }
+  # A missing bundle is a failure too.
+  mkdir -p "$app2" && printf '{"name":"@mmx-agent/electron"}\n' > "$app2/package.json"
+  if node scripts/patch_linux.js "$app2" >"$SBOX/patch-fail2.log" 2>&1; then
+    echo "patch_linux succeeded without a bundle" >&2; return 1
+  fi
+  grep -q 'file not found' "$SBOX/patch-fail2.log" || { echo "wrong failure reason" >&2; return 1; }
+  return 0
+}
+run_case "2c a missing required patch target fails the build" case_required_patch_failure
 
 # ============================================================================
 # Group 3: mid-build failure keeps the old installation intact
@@ -449,11 +528,14 @@ case_native_modules() {
     . "$ROOT/scripts/lib_native_pkgs.sh"
     . "$ROOT/scripts/lib_native_build.sh"
     local fn
-    for fn in native_strip_macos native_stub_mac_permissions \
+    for fn in native_strip_macos \
+              native_stub_mac_permissions \
               native_swap_screenshots native_install_mariozechner_clipboard \
               native_install_vscode_ripgrep native_install_cua_driver \
               native_install_napi_keyring native_install_esbuild_linux \
+              native_install_ubjs_node \
               native_warn_missing_linux_platform_pkgs \
+              native_warn_missing_linux_resources \
               native_install_better_sqlite3 \
               native_install_node_pty_linux native_build_session_transfer_client; do
       [ "$(type -t "$fn")" = function ] || { echo "missing function: $fn" >&2; exit 1; }
@@ -643,6 +725,197 @@ case_warn_missing_linux_pkgs() {
 }
 run_case "7c missing-Linux-platform-package sweep warns once per prefix, silent otherwise" \
   case_warn_missing_linux_pkgs
+
+# ----------------------------------------------------------------------------
+# Group 7d: generic darwin/win32 sweep (node_modules + resources/resources)
+# ----------------------------------------------------------------------------
+case_generic_strip() {
+  (
+    set -u
+    . "$ROOT/scripts/lib_common.sh"
+    . "$ROOT/scripts/lib_native_strip.sh"
+    local nm="$SBOX/nm-generic" res="$SBOX/res-generic" d
+    rm -rf "$nm" "$res"
+    mkdir -p "$nm/@trycua/cua-driver-darwin-x64" \
+             "$nm/@ubjs/node-darwin-x64" \
+             "$nm/@esbuild/darwin-x64" \
+             "$nm/@esbuild/linux-x64" \
+             "$nm/bare-url/prebuilds/darwin-x64" \
+             "$nm/bare-url/prebuilds/win32-arm64" \
+             "$nm/bare-url/prebuilds/linux-x64" \
+             "$nm/@earendil-works/pi-tui/native/darwin" \
+             "$nm/keep-me"
+    printf 'x\n' > "$nm/keep-me/index.js"
+    printf 'x\n' > "$nm/keep-me/lib.darwin-x64.node"
+    mkdir -p "$res/session-transfer/darwin-x64" \
+             "$res/session-transfer/linux-x64" \
+             "$res/mcode-tools/native/win32-x64" \
+             "$res/computer-use/0.47.9/darwin-x64"
+    native_strip_macos "$nm" >"$SBOX/generic-strip.log" 2>&1 || exit 1
+    [ "$(type -t native_strip_macos_resources)" = function ] \
+      && { echo "a resources strip stage must not exist" >&2; exit 1; }
+    for d in "@trycua/cua-driver-darwin-x64" "@ubjs/node-darwin-x64" "@esbuild/darwin-x64" \
+             "bare-url/prebuilds/darwin-x64" "bare-url/prebuilds/win32-arm64" \
+             "@earendil-works/pi-tui/native/darwin"; do
+      [ ! -e "$nm/$d" ] || { echo "not stripped: $d" >&2; exit 1; }
+    done
+    [ -d "$nm/@esbuild/linux-x64" ] || { echo "linux platform package removed" >&2; exit 1; }
+    [ -d "$nm/bare-url/prebuilds/linux-x64" ] || { echo "linux prebuild removed" >&2; exit 1; }
+    [ -f "$nm/keep-me/index.js" ] || { echo "unrelated package damaged" >&2; exit 1; }
+    [ ! -e "$nm/keep-me/lib.darwin-x64.node" ] || { echo "darwin .node kept" >&2; exit 1; }
+    # resources/resources is deliberately NOT stripped: it holds
+    # manifest-validated embedded resources (mcode-tools declares its win32
+    # native payloads), so a missing foreign-platform directory breaks
+    # startup. The foreign directories must survive untouched.
+    [ -d "$res/session-transfer/darwin-x64" ] || { echo "darwin session-transfer was stripped" >&2; exit 1; }
+    [ -d "$res/session-transfer/linux-x64" ] || { echo "linux session-transfer missing" >&2; exit 1; }
+    [ -d "$res/mcode-tools/native/win32-x64" ] || { echo "declared win32 native dir was stripped" >&2; exit 1; }
+    [ -d "$res/computer-use/0.47.9/darwin-x64" ] || { echo "darwin computer-use was stripped" >&2; exit 1; }
+    exit 0
+  )
+}
+run_case "7d generic sweep strips darwin/win32 dirs in node_modules, leaves resources alone" \
+  case_generic_strip
+
+# ----------------------------------------------------------------------------
+# Group 7e: the sweep covers unscoped packages, nested prebuilds and resources
+# ----------------------------------------------------------------------------
+case_sweep_coverage() {
+  (
+    set -u
+    . "$ROOT/scripts/lib_common.sh"
+    . "$ROOT/scripts/lib_native_pkgs.sh"
+    local nm="$SBOX/nm-sweep" res="$SBOX/res-sweep"
+    rm -rf "$nm" "$res"
+    mkdir -p "$nm/node-screenshots-darwin-x64" \
+             "$nm/node-screenshots-linux-x64-gnu" \
+             "$nm/bare-url/prebuilds/darwin-x64" \
+             "$nm/bare-fs/prebuilds/linux-x64" \
+             "$nm/@ubjs/node-darwin-x64" \
+             "$nm/@ubjs/node-linux-x64-gnu"
+    mkdir -p "$res/session-transfer/darwin-x64" \
+             "$res/session-transfer/linux-x64" \
+             "$res/mcode-tools/native/win32-x64"
+    native_warn_missing_linux_platform_pkgs "$nm" x64 >"$SBOX/sweep-nm.log" 2>&1 || exit 1
+    native_warn_missing_linux_resources "$res" x64 >"$SBOX/sweep-res.log" 2>&1 || exit 1
+    grep -q 'no Linux platform package for bare-url/prebuilds (found bare-url/prebuilds/darwin-x64)' \
+      "$SBOX/sweep-nm.log" || { echo "nested prebuild dir not reported" >&2; cat "$SBOX/sweep-nm.log" >&2; exit 1; }
+    ! grep -q 'node-screenshots' "$SBOX/sweep-nm.log" \
+      || { echo "unscoped package with a linux sibling reported" >&2; exit 1; }
+    ! grep -q '@ubjs' "$SBOX/sweep-nm.log" \
+      || { echo "scoped package with a linux sibling reported" >&2; exit 1; }
+    ! grep -q 'bare-fs' "$SBOX/sweep-nm.log" \
+      || { echo "package without a darwin sibling reported" >&2; exit 1; }
+    grep -q 'no Linux build for mcode-tools/native (found mcode-tools/native/win32-x64)' \
+      "$SBOX/sweep-res.log" || { echo "resource payload dir not reported" >&2; cat "$SBOX/sweep-res.log" >&2; exit 1; }
+    ! grep -q 'session-transfer' "$SBOX/sweep-res.log" \
+      || { echo "resource dir with a linux sibling reported" >&2; exit 1; }
+    exit 0
+  )
+}
+run_case "7e sweep covers unscoped packages, nested prebuilds and runtime resources" \
+  case_sweep_coverage
+
+# ----------------------------------------------------------------------------
+# Group 7f: @ubjs/node installer (offline, stubbed npm)
+# ----------------------------------------------------------------------------
+case_native_pkgs_ubjs() {
+  (
+    set -u
+    . "$ROOT/scripts/lib_common.sh"
+    . "$ROOT/scripts/lib_native_pkgs.sh"
+    local stub="$SBOX/stub-npm"
+    mk_npm_stub "$stub"
+    export PATH="$stub:$PATH"
+    export MMX_TEST_NPM_MARK="$SBOX/npm-ubjs.mark"
+    unset MMX_LIBC || true
+
+    # no main package => no-op, npm never touched
+    local nm="$SBOX/nm-ubjs-empty"
+    rm -rf "$nm"; mkdir -p "$nm"
+    : > "$MMX_TEST_NPM_MARK"
+    native_install_ubjs_node "$nm" x64 >"$SBOX/ubjs-empty.log" 2>&1 || exit 1
+    [ ! -s "$MMX_TEST_NPM_MARK" ] || { echo "npm called with no main package" >&2; exit 1; }
+
+    # failing npm => warn, no partial dir, recorded as an optional degradation
+    local nm2="$SBOX/nm-ubjs-fail"
+    rm -rf "$nm2"; mkdir -p "$nm2/@ubjs/node"
+    printf '{"name":"@ubjs/node","version":"0.31.0-3"}\n' > "$nm2/@ubjs/node/package.json"
+    export MMX_TEST_NPM_MODE=fail
+    native_install_ubjs_node "$nm2" x64 >"$SBOX/ubjs-fail.log" 2>&1 || exit 1
+    [ ! -e "$nm2/@ubjs/node-linux-x64-gnu" ] || { echo "partial dir left behind" >&2; exit 1; }
+    grep -q 'degraded (optional): @ubjs/node' "$SBOX/ubjs-fail.log" \
+      || { echo "no degradation note" >&2; cat "$SBOX/ubjs-fail.log" >&2; exit 1; }
+
+    # happy path
+    local nm3="$SBOX/nm-ubjs-ok"
+    rm -rf "$nm3"; mkdir -p "$nm3/@ubjs/node"
+    printf '{"name":"@ubjs/node","version":"0.31.0-3"}\n' > "$nm3/@ubjs/node/package.json"
+    export MMX_TEST_NPM_MODE=node
+    native_install_ubjs_node "$nm3" x64 >"$SBOX/ubjs-ok.log" 2>&1 || exit 1
+    find "$nm3/@ubjs/node-linux-x64-gnu" -type f -name '*.node' -print -quit | grep -q . \
+      || { echo "ubjs .node not installed" >&2; exit 1; }
+    exit 0
+  )
+}
+run_case "7f @ubjs/node installer: no-op, degrade, install (offline)" case_native_pkgs_ubjs
+
+# ----------------------------------------------------------------------------
+# Group 7g: degradation bookkeeping (build-info.json + critical-feature gate)
+# ----------------------------------------------------------------------------
+case_degradation_bookkeeping() {
+  (
+    set -u
+    . "$ROOT/scripts/lib_common.sh"
+    [ -z "$(native_degraded_json)" ] || { echo "empty list produced JSON" >&2; exit 1; }
+    assert_no_critical_degradation || { echo "clean build reported as degraded" >&2; exit 1; }
+
+    native_degraded_note optional a
+    native_degraded_note critical b
+    native_degraded_note optional c
+    printf '[\n%s\n]\n' "$(native_degraded_json)" > "$SBOX/degraded.json"
+    node -e '
+      const d = require(process.argv[1]);
+      const want = ["optional:a", "critical:b", "optional:c"];
+      if (JSON.stringify(d) !== JSON.stringify(want)) process.exit(1);
+    ' "$SBOX/degraded.json" || { echo "degraded_features JSON is wrong" >&2; cat "$SBOX/degraded.json" >&2; exit 1; }
+
+    assert_no_critical_degradation && { echo "critical degradation not detected" >&2; exit 1; }
+
+    printf '{"degraded_features":["optional:a","critical:b"]}\n' > "$SBOX/info-crit.json"
+    assert_no_critical_degradation "$SBOX/info-crit.json" \
+      && { echo "critical entry in build-info.json not detected" >&2; exit 1; }
+    printf '{"degraded_features":["optional:a"]}\n' > "$SBOX/info-ok.json"
+    assert_no_critical_degradation "$SBOX/info-ok.json" \
+      || { echo "optional-only build-info.json rejected" >&2; exit 1; }
+    exit 0
+  )
+}
+run_case "7g degradation bookkeeping: JSON list + critical gate (in-memory and build-info.json)" \
+  case_degradation_bookkeeping
+
+# ----------------------------------------------------------------------------
+# Group 7h: Electron version detection must fail loudly without a fallback
+# ----------------------------------------------------------------------------
+case_electron_detection() {
+  (
+    set -u
+    . "$ROOT/scripts/lib_common.sh"
+    . "$ROOT/scripts/lib_dmg.sh"
+    local app="$SBOX/app-no-plist" out rc=0
+    rm -rf "$app"; mkdir -p "$app/Contents"
+    out="$(dmg_detect_electron "$app" 2>&1)"; rc=$?
+    [ "$rc" -ne 0 ] || { echo "undetectable Electron version did not fail the build" >&2; exit 1; }
+    printf '%s\n' "$out" | grep -q 'MMX_ELECTRON_FALLBACK' \
+      || { echo "unexpected error text: $out" >&2; exit 1; }
+    MMX_ELECTRON_FALLBACK=41.0.0
+    [ "$(dmg_detect_electron "$app" 2>/dev/null)" = "41.0.0" ] \
+      || { echo "explicit fallback was not used" >&2; exit 1; }
+    exit 0
+  )
+}
+run_case "7h Electron detection dies without a fallback, honours an explicit one" \
+  case_electron_detection
 
 # ============================================================================
 # Group 8: the test run did not dirty the repository

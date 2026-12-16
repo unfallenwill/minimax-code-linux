@@ -12,7 +12,7 @@ set -o pipefail
 : "${MMX_WMCLASS:=minimax-code}"
 : "${MMX_BIN:=minimax-code}"
 : "${MMX_INSTALL_PREFIX:=/opt/minimax-code}"     # in-package path used by nfpm templates
-: "${MMX_ELECTRON_FALLBACK:=38.3.0}"
+: "${MMX_ELECTRON_FALLBACK:=}"
 : "${MMX_ELECTRON_REPO:=electron/electron}"       # GitHub owner/repo for Electron releases
 : "${MMX_UPSTREAM_DMG_URL:=}"                     # set for CI auto-download; empty => require --dmg
 : "${MMX_CACHE_DIR:=$HOME/.cache/minimax-code-linux}"
@@ -103,6 +103,80 @@ publish_staged_dir() {
     fi
   fi
   return 1
+}
+
+# ---- Degraded native features ----------------------------------------------
+# Native installers that cannot provide a module still return success (a local
+# build should stay usable), but they record the consequence here. install.sh
+# writes the list into build-info.json; packaging/build.sh refuses to publish a
+# package with a degraded CRITICAL feature unless MMX_ALLOW_DEGRADED=1, and
+# MMX_STRICT_NATIVE=1 makes install.sh itself fail immediately.
+MMX_DEGRADED_FEATURES=()
+
+# native_degraded_note <critical|optional> <feature>
+native_degraded_note() {
+  local level="$1" feature="$2"
+  MMX_DEGRADED_FEATURES+=("$level:$feature")
+  warn "degraded ($level): $feature"
+}
+
+# Print the recorded degradations as JSON array items (one per line), comma
+# separated, ready to be dropped into a build-info.json "degraded_features"
+# array. Prints nothing for an empty list.
+native_degraded_json() {
+  local n="${#MMX_DEGRADED_FEATURES[@]}" i
+  for ((i = 0; i < n; i++)); do
+    if [ "$i" -eq $((n - 1)) ]; then
+      printf '    "%s"\n' "${MMX_DEGRADED_FEATURES[$i]}"
+    else
+      printf '    "%s",\n' "${MMX_DEGRADED_FEATURES[$i]}"
+    fi
+  done
+}
+
+# Fail when any critical feature is degraded. install.sh uses this for
+# MMX_STRICT_NATIVE=1; packaging/build.sh re-checks the published build-info.json.
+#   assert_no_critical_degradation [build-info.json]
+assert_no_critical_degradation() {
+  local info="${1:-}"
+  local list=""
+  if [ -n "$info" ]; then
+    [ -f "$info" ] || die "build-info.json not found: $info"
+    list="$(node -e '
+      const j = require(process.argv[1]);
+      const d = Array.isArray(j.degraded_features) ? j.degraded_features : [];
+      console.log(d.filter((e) => String(e).startsWith("critical:")).join("\n"));
+    ' "$info" 2>/dev/null || true)"
+  else
+    local entry
+    for entry in "${MMX_DEGRADED_FEATURES[@]}"; do
+      case "$entry" in critical:*) list="$list$entry
+" ;; esac
+    done
+  fi
+  [ -z "$list" ] && return 0
+  warn "critical native features are missing from this build:"
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && warn "  - ${line#critical:}"
+  done <<EOF
+$list
+EOF
+  return 1
+}
+
+# ---- Foreign-platform directory sweep --------------------------------------
+# Directory names that can never load on Linux: a `darwin`/`win32` hyphen
+# segment (node-screenshots-darwin-x64, @esbuild/darwin-x64,
+# prebuilds/win32-arm64) or the bare platform name (pi-tui/native/darwin).
+# Emits the matching `find` arguments, one per line, for `mapfile -t`; used by
+# the native strip stage (delete) and the missing-platform-package sweep (warn).
+_native_foreign_dir_args() {
+  printf '%s\n' -type d \( \
+    -name darwin -o -name win32 \
+    -o -name 'darwin-*' -o -name 'win32-*' \
+    -o -name '*-darwin' -o -name '*-win32' \
+    -o -name '*-darwin-*' -o -name '*-win32-*' \)
 }
 
 # ---- Downloads --------------------------------------------------------------

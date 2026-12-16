@@ -1,50 +1,64 @@
 #!/usr/bin/env node
-// Minimal Linux adaptation patches for the extracted MiniMax Code main bundle.
+// Linux adaptation patches for the extracted MiniMax Code app.
 //
 // These are small, surgical, idempotent edits to make the macOS-origin app
 // behave on Linux. We deliberately avoid importing any upstream "patch
 // framework" — each transform is a literal, commented change to a known file.
 //
-// Usage: node patch_linux.js <path-to-extracted-app-dir>
+// Since 3.1.27 the main process is ONE self-contained esbuild bundle
+// (package.json#main = dist/main/bundle/index.cjs). The separate
+// dist/main/**/*.js files are still emitted, but the main process never loads
+// them (the utility/CUA child processes load a few of their own files, none of
+// which are patched here). So every transform below targets the bundle, and
+// every transform is REQUIRED: if the file is missing, the pattern no longer
+// matches, or the patch was not applied, the build fails instead of silently
+// shipping an unpatched app. A patch that silently stops matching is how the
+// tray menu and the login/onboarding windows regressed in 3.1.27.
+//
+// Usage: node patch_linux.js <path-to-extracted-app-dir> [linux-package-id]
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
 
 const root = process.argv[2];
 if (!root || !fs.existsSync(root)) {
-  console.error("[patch] usage: patch_linux.js <app-dir>");
+  console.error("[patch] usage: patch_linux.js <app-dir> [pkg-name]");
   process.exit(2);
 }
 const log = (m) => console.error("[patch] " + m);
 let changed = 0;
+const failures = [];
+const fail = (m) => { if (!failures.includes(m)) failures.push(m); };
 
-// patchFile(rel, [[name, regex, replacement], ...]) — applies each transform once.
-// A transform may be [name, regex, replacement, doneRegex]: when doneRegex is
-// provided and already matches the file, the transform is skipped, which keeps
-// re-runs idempotent even if `regex` would otherwise keep matching.
+// patchFile(rel, [[name, regex, replacement, doneRegex], ...]) applies each
+// transform once.
+//
+//   doneRegex  when it already matches, the transform is treated as applied
+//              (keeps re-runs idempotent even if `regex` would match again).
+//
+// Every transform passed here is required: a missing file or a pattern that
+// no longer matches is recorded as a failure and makes the script exit 1.
 function patchFile(rel, transforms) {
   const f = path.join(root, rel);
-  if (!fs.existsSync(f)) { log("skip (missing): " + rel); return; }
+  if (!fs.existsSync(f)) {
+    log("MISSING (required): " + rel);
+    fail(rel + ": file not found");
+    return;
+  }
   let s = fs.readFileSync(f, "utf8");
   const orig = s;
   for (const [name, re, repl, done] of transforms) {
     if (done && done.test(s)) { log(rel + ": " + name + " (already applied)"); continue; }
-    if (re.test(s)) { s = s.replace(re, repl); log(rel + ": " + name); changed++; }
+    if (re.test(s)) { s = s.replace(re, repl); log(rel + ": " + name); changed++; continue; }
+    log("NO MATCH (required): " + rel + ": " + name);
+    fail(rel + ": pattern not found — " + name);
   }
   if (s !== orig) fs.writeFileSync(f, s);
 }
 
-// 1) Login & onboarding windows are fixed-size on macOS (resizable: false). On
-//    Linux a non-resizable window is also non-maximizable, so "maximize" does
-//    nothing. Make them resizable so they can be maximized/restored.
-patchFile("dist/main/windows/loginWindow.js", [
-  ["login resizable:false -> true", /resizable:\s*false/, "resizable: true"],
-]);
-patchFile("dist/main/windows/onboardingWindow.js", [
-  ["onboarding resizable:false -> true", /resizable:\s*false/, "resizable: true"],
-]);
+const BUNDLE = "dist/main/bundle/index.cjs";
 
-// 3) Rewrite the app's package.json "name". On Linux the Chromium Wayland
+// 1) Rewrite the app's package.json "name". On Linux the Chromium Wayland
 //    app_id (and the X11 WM_CLASS captured at process startup) lock to the
 //    INITIAL app.name, which defaults to package.json#name. The upstream value
 //    "@mmx-agent/electron" therefore becomes the app_id, so GNOME/KDE cannot
@@ -53,14 +67,77 @@ patchFile("dist/main/windows/onboardingWindow.js", [
 //    the taskbar plus a "@mmx-agent/electron" tooltip. Neither app.setName()
 //    (runs after the id is locked) nor the electron `--class` flag (ignored by
 //    ozone-wayland) can override it, so the package name itself is the only
-//    lever. This does NOT change userData: main/index.js calls setName("MiniMax")
+//    lever. This does NOT change userData: the app calls setName("MiniMax")
 //    before getPath("userData"), so the data dir stays ~/.config/MiniMax.
-//    $2 (argv[3]) = the linux package id (defaults to "minimax-code").
+//    argv[3] = the linux package id (defaults to "minimax-code").
 const pkgName = process.argv[3] || "minimax-code";
-patchFile("package.json", [
-  [`package name -> "${pkgName}" (Wayland app_id / X11 WM_CLASS)`,
-   /"name":\s*"@mmx-agent\/electron"/,
-   `"name": "${pkgName}"`],
+{
+  // Rewrite whatever the upstream package name is (currently
+  // "@mmx-agent/electron") so a future rename does not silently change the
+  // app_id. Only the first "name" key is touched (it also works for a
+  // single-line package.json), and the result is verified by re-parsing the
+  // JSON.
+  const f = path.join(root, "package.json");
+  if (!fs.existsSync(f)) {
+    log("MISSING (required): package.json");
+    fail("package.json: file not found");
+  } else {
+    const name = `package name -> "${pkgName}" (Wayland app_id / X11 WM_CLASS)`;
+    const orig = fs.readFileSync(f, "utf8");
+    let current = "";
+    try { current = JSON.parse(orig).name || ""; } catch (e) { current = ""; }
+    if (current === pkgName) {
+      log("package.json: " + name + " (already applied)");
+    } else {
+      const next = orig.replace(/"name":\s*"[^"]*"/, `"name": "${pkgName}"`);
+      let applied = "";
+      try { applied = JSON.parse(next).name || ""; } catch (e) { applied = ""; }
+      if (applied === pkgName) {
+        fs.writeFileSync(f, next);
+        log("package.json: " + name);
+        changed++;
+      } else {
+        log("NO MATCH (required): package.json: " + name);
+        fail("package.json: could not rewrite the package name");
+      }
+    }
+  }
+}
+
+// 2) Force app.isPackaged = true before anything reads it.
+//
+//    Electron derives isPackaged from its own install layout, not from argv:
+//    a stock Electron binary paired with an external resources tree (unpacked
+//    resources/app/ or resources/app.asar) always reports false. Upstream gates
+//    on it and the unpackaged branches assume a development checkout:
+//      a) the mcode-tools module runs a development-only resource helper that
+//         is not in the package, so startup settled on ready_degraded;
+//      b) shouldUseDevNativeSqlite() kicks off a from-source better-sqlite3
+//         rebuild through a prebuild-install binary that does not exist here.
+//
+//    The define is guarded: when the bundle is ever loaded under
+//    ELECTRON_RUN_AS_NODE (utility/child processes) require("electron") returns
+//    a PATH STRING, so electron.app is undefined and an unguarded
+//    defineProperty would throw at module load.
+patchFile(BUNDLE, [
+  ["force app.isPackaged = true (guarded)",
+   /^const __mavisModule = require\("node:module"\);/m,
+   'const __mmxLinuxElectron = require("electron");\n' +
+   'if (__mmxLinuxElectron && __mmxLinuxElectron.app) {\n' +
+   '  Object.defineProperty(__mmxLinuxElectron.app, "isPackaged", { value: true, configurable: true });\n' +
+   '}\n$&',
+   /Object\.defineProperty\((?:require\("electron"\)\.app|__mmxLinuxElectron\.app), "isPackaged"/],
+]);
+
+// 3) shouldUseDevNativeSqlite: only a real app.asar app path counts as a
+//    packaged build. The compiled Linux app already ships the Electron build of
+//    better-sqlite3, and a from-source rebuild needs prebuild-install, which
+//    this package does not ship.
+patchFile(BUNDLE, [
+  ["skip development SQLite rebuild for the compiled Linux bundle",
+   /function shouldUseDevNativeSqlite\(entryPoint, electronApp\) \{\s*if \(entryPoint\.kind === "typescript"\) return true;\s*if \(electronApp\.isPackaged === false\) return true;\s*return !electronApp\.getAppPath\(\)\.includes\("app\.asar"\);\s*\}/,
+   'function shouldUseDevNativeSqlite(entryPoint, electronApp) {\n  return entryPoint.kind === "typescript";\n}',
+   /function shouldUseDevNativeSqlite\(entryPoint, electronApp\) \{\s*return entryPoint\.kind === "typescript";\s*\}/],
 ]);
 
 // 4) Tray context menu. Upstream avoids setContextMenu (it intercepts
@@ -68,136 +145,42 @@ patchFile("package.json", [
 //    That breaks on Linux: under StatusNotifierItem (AppIndicator on GNOME,
 //    native on KDE) the shell renders the tray menu itself and never forwards
 //    right-click to the app, so with setContextMenu(null) no menu appears at
-//    all. This is a Linux-only package, so just register the menu via
-//    setContextMenu; left-click still fires 'click' (bring-to-front) below.
-patchFile("dist/main/modules/tray/index.js", [
+//    all. This is a Linux-only package, so register the menu via
+//    setContextMenu; left-click still fires 'click' (bring-to-front).
+patchFile(BUNDLE, [
   ["tray: setContextMenu so the Linux shell renders the menu",
-   /\/\/[^\n]*\n(\s*)t\.setContextMenu\(null\);/,
-   "// Linux: the shell (SNI / AppIndicator on GNOME, native on KDE) renders the\n" +
-   "$1// tray menu itself and never forwards right-click to the app, so register it\n" +
-   "$1// via setContextMenu. Left-click still fires 'click' (bring-to-front) below.\n" +
-   "$1t.setContextMenu(createContextMenu());"],
+   /(\n\s*)t\.setContextMenu\(null\);/,
+   "$1t.setContextMenu(createContextMenu());",
+   /t\.setContextMenu\(createContextMenu\(\)\);/],
 ]);
 
-// 5) Force app.isPackaged = true. Upstream gates two subsystems on
-//    `app.isPackaged`, and both branches assume a real macOS .app bundle:
-//
-//    a) modules/mcode-tools/index.js picks the "resolved resource" path
-//       (process.resourcesPath/resources/mcode-tools, which we DO ship) when
-//       isPackaged, and otherwise runs the development-only helper
-//       scripts/mcode-tools-dev-resource.mjs -- a file that exists in the
-//       upstream source tree but is NOT in the packaged app. On Linux the
-//       helper is absent, so every launch threw
-//       "mcode-tools development resource preparation failed" and the
-//       lifecycle settled on ready_degraded.
-//    b) modules/local-runtime/native-sqlite-env.js#shouldUseDevNativeSqlite
-//       returns true as soon as isPackaged === false, kicking off a from-
-//       source rebuild of better-sqlite3 via a `prebuild-install` binary that
-//       does not exist in the package -- hence the repeated
-//       "prebuild-install binary not found" on each start.
-//
-//    Electron derives isPackaged from its own install layout, not from argv:
-//    we verified on this Electron build that BOTH an unpacked resources/app/
-//    directory and a resources/app.asar still report isPackaged === false,
-//    because a stock Electron binary paired with an external resources tree
-//    is never a "packaged app". No launcher or layout change can fix it, so
-//    the flag has to be overridden in JS.
-//
-//    We pin it right after `require("electron")` in the main entry point,
-//    which runs before any lifecycle module is imported. Every module resolves
-//    `require("electron")` through the same singleton, so one defineProperty
-//    covers them all. The define is configurable so re-running this script is
-//    idempotent, and we skip the file entirely if the marker is already there.
-//
-//    Scope note: this only flips gates that assume a macOS bundle. The code
-//    behind them resolves against process.resourcesPath (mcode-tools,
-//    pptx-core, desktop eval capture), which we reproduce faithfully, so the
-//    packaged branch is the correct one to take.
-patchFile("dist/main/index.js", [
-  ["force app.isPackaged = true (macOS-bundle gates: mcode-tools, dev-native sqlite)",
-   /const electron_1 = require\("electron"\);\n/,
-   (m) => m +
-     '// Linux (unofficial build): Electron reports isPackaged === false for a\n' +
-     '// stock Electron binary + external resources tree, which sends upstream\n' +
-     '// down macOS-dev-only branches (mcode-tools dev-resource helper and the\n' +
-     '// from-source better-sqlite3 rebuild). Neither exists in a package, so\n' +
-     '// pin the flag before any lifecycle module is imported.\n' +
-     'Object.defineProperty(require("electron").app, "isPackaged", { value: true, configurable: true });\n',
-   /Object\.defineProperty\(require\("electron"\)\.app, "isPackaged"/],
-]);
-
-// 3.1.27 starts this self-contained bundle. It never imports the patched
-// index.js above. Set the flag before any module reads it, or runtime-init
-// tries to load the absent development prompt-config helper before postMessage.
-// SQLite also tests for an app.asar path independently of isPackaged. The
-// compiled Linux app already has the Electron build of better-sqlite3.
-patchFile("dist/main/bundle/index.cjs", [
-  ["use packaged resources before initializing the main bundle",
-   /^const __mavisModule = require\("node:module"\);/m,
-   'Object.defineProperty(require("electron").app, "isPackaged", { value: true, configurable: true });\n$&',
-   /Object\.defineProperty\(require\("electron"\)\.app, "isPackaged"/],
-  ["skip development SQLite rebuild for the compiled Linux bundle",
-   /function shouldUseDevNativeSqlite\(entryPoint, electronApp\) \{\s*if \(entryPoint\.kind === "typescript"\) return true;\s*if \(electronApp\.isPackaged === false\) return true;\s*return !electronApp\.getAppPath\(\)\.includes\("app\.asar"\);\s*\}/,
-   'function shouldUseDevNativeSqlite(entryPoint, electronApp) {\n  return entryPoint.kind === "typescript";\n}'],
-]);
-
-// 6) shouldUseDevNativeSqlite also fires inside the UtilityRuntime child
-//    process, which patch #5 cannot reach. That process runs with
-//    ELECTRON_RUN_AS_NODE=1, so `require('electron')` resolves to the module
-//    PATH STRING rather than the electron module -- electron.app is therefore
-//    undefined and getElectronApp() falls into its catch, returning undefined.
-//    prepareLocalRuntimeNativeSqliteEnv() then bails at `!electronApp` and the
-//    from-source better-sqlite3 rebuild is skipped... except the error we saw
-//    came from ensureDevNativeBetterSqlite3, reached via resolveLocalRuntimeRepoRoot
-//    in the *main* process too. Rather than guess which of the two processes
-//    logged it, make the predicate itself return false unless we are genuinely
-//    running from an app.asar: that is the only layout upstream means by
-//    "packaged", and it is the one condition that cannot be true here.
-patchFile("dist/main/modules/local-runtime/native-sqlite-env.js", [
-  ["shouldUseDevNativeSqlite: only an app.asar app path is a packaged build",
-   /function shouldUseDevNativeSqlite\(entryPoint, electronApp\) \{\n(\s*)if \(entryPoint\.kind === 'typescript'\)\n\s*return true;\n\s*if \(electronApp\.isPackaged === false\)\n\s*return true;\n\s*return !electronApp\.getAppPath\(\)\.includes\('app\.asar'\);/,
-   (m, indent) =>
-     "function shouldUseDevNativeSqlite(entryPoint, electronApp) {\n" +
-     indent + "if (entryPoint.kind === 'typescript')\n" +
-     indent + "    return true;\n" +
-     indent + "// Linux (unofficial build): this package ships resources/app/ as an\n" +
-     indent + "// unpacked directory, and the UtilityRuntime child cannot read\n" +
-     indent + "// electron.app at all (ELECTRON_RUN_AS_NODE makes require('electron')\n" +
-     indent + "// return a path string). Both cases made us attempt a from-source\n" +
-     indent + "// better-sqlite3 rebuild that needs prebuild-install, which this\n" +
-     indent + "// package does not ship. better-sqlite3 is already installed for\n" +
-     indent + "// Electron/linux by install.sh, so only a real app.asar counts.\n" +
-     indent + "return Boolean(electronApp?.getAppPath?.().includes('app.asar'));"],
-]);
-
-// 7) computer-use (Cua Driver) platform gates.
-//
-//    The macOS DMG ships only @trycua/cua-driver-darwin-*, but upstream PUBLISHES
-//    a Linux build (cua-driver-linux-x64-gnu) and its own resolveLibPath() already
-//    resolves linux-<arch>-<libc> -- so the driver itself is not the blocker; it is
-//    these allowlists. Four modules bail out on anything that is not darwin/win32,
-//    which silently disables the pointer, the click overlay, element_token
-//    coordinate targeting, and window handoff. Adding 'linux' to each allowlist
-//    re-enables them.
-//
-//    Deliberately NOT touched:
-//      - cua-launch-observation.js / cua-preview.js  : macOS-only preview capture.
-//      - cua-utility-server.js `platform !== 'darwin'` blocks at 490/512/678 :
-//        version/os-specific macOS 24 workarounds, not platform gating. Relaxing
-//        them would apply a macOS fix on Linux.
-//      - cua-utility-server.js modifier mapping : already correct on Linux
-//        (platformPrimaryModifier() returns 'ctrl').
-for (const rel of [
-  "dist/main/modules/local-runtime/computer-use/cua-pointer.js",
-  "dist/main/modules/local-runtime/computer-use/cua-overlay.js",
-  "dist/main/modules/local-runtime/computer-use/cua-pointer-target.js",
-  "dist/main/modules/local-runtime/computer-use/cua-window-handoff.js",
-]) {
-  patchFile(rel, [
-    ["allow linux in the computer-use platform allowlist",
-     /\['(darwin|win32)', '(win32|darwin)'\]\.includes\((process\.platform|this\.platform)\)/,
-     (_m, a, b, p) => `['${a}', '${b}', 'linux'].includes(${p})`],
+// 5) Login & onboarding windows are fixed-size on macOS (resizable: false). On
+//    Linux a non-resizable window is also non-maximizable, so "maximize" does
+//    nothing. Make them resizable. The match is scoped to each window factory
+//    so it cannot hit the unrelated `resizable: false` options elsewhere in
+//    the bundle (capture windows, popups, ...).
+for (const [label, fn] of [["onboarding", "createOnboardingWindow"], ["login", "createLoginWindow"]]) {
+  patchFile(BUNDLE, [
+    [`${label} window resizable:false -> true`,
+     new RegExp(`(async function ${fn}\\(([^)]*)\\) \\{)([\\s\\S]{0,400}?)resizable: false`),
+     (_m, head, _args, mid) => `${head}${mid}resizable: true`,
+     new RegExp(`async function ${fn}\\(([^)]*)\\) \\{[\\s\\S]{0,400}?resizable: true`)],
   ]);
 }
 
+// Computer Use is NOT supported on Linux in this package.
+//
+// Upstream 3.1.27 has an embedded Linux driver design (EMBEDDED_LINUX_COMPONENT,
+// createCuaDriverRuntime({embedded:true})) but it is not wired into the desktop
+// build: both the main process and the CUA child resolve the component through
+// prepareInstalledPackagedComponent(), which rejects anything that is not
+// darwin/win32, and the packaged release token and resources only cover
+// darwin. Relaxing the per-module allowlists does not change that, so we do not
+// pretend to enable the feature here. See AGENTS.md.
+
+if (failures.length) {
+  for (const f of failures) log("FAILED: " + f);
+  log(`aborting: ${failures.length} required patch(es) could not be applied`);
+  process.exit(1);
+}
 log(changed ? `done (${changed} transform(s))` : "no changes needed");

@@ -10,7 +10,18 @@
 #
 # Companion modules: lib_native_strip.sh (offline strip/stub) and
 # lib_native_pkgs.sh (platform packages fetched from npm).
+#
+# A failed build is recorded through native_degraded_note (lib_common.sh):
+# better-sqlite3 and node-pty are "critical" (persistence and PTY support have
+# no fallback), the session-transfer client is "optional".
 # shellcheck shell=bash
+
+# native_degraded_note lives in lib_common.sh; keep these builders usable
+# (degradation is then only logged, not recorded) if the library is sourced on
+# its own.
+if ! command -v native_degraded_note >/dev/null 2>&1; then
+  native_degraded_note() { printf '[warn] degraded: %s\n' "$*" >&2; }
+fi
 
 # Reinstall better-sqlite3 as a full package built for the Electron runtime.
 # The bundled copy is stripped (no source/binding.gyp) and its .node is darwin.
@@ -37,6 +48,7 @@ native_install_better_sqlite3() {
     info "better-sqlite3 installed (linux-$arch electron build)"
   else
     warn "better-sqlite3 install failed (see $work/install.log); the app may fail to persist data"
+    native_degraded_note critical better-sqlite3
   fi
   rm -rf "$work"
   return 0
@@ -83,6 +95,7 @@ native_install_node_pty_linux() {
     >"$work/build.log" 2>&1 ) || rc=$?
   if [ $rc -ne 0 ] || [ ! -f "$work/node_modules/node-pty/build/Release/pty.node" ]; then
     warn "node-pty pty.node build failed (see $work/build.log); PTY support will be broken"
+    native_degraded_note critical node-pty
     rm -rf "$work"; return 0
   fi
   # spawn-helper: tiny standalone C++ binary (no Electron deps). node-pty's
@@ -90,6 +103,7 @@ native_install_node_pty_linux() {
   g++ -O2 -o "$work/spawn-helper" "$work/node_modules/node-pty/src/unix/spawn-helper.cc" \
     >>"$work/build.log" 2>&1 || {
       warn "spawn-helper compile failed (see $work/build.log); pty.fork() will fail"
+      native_degraded_note critical node-pty
       rm -rf "$work"; return 0
     }
   mkdir -p "$main/prebuilds/$want"
@@ -120,14 +134,25 @@ native_build_session_transfer_client() {
   # directly, and the build runs under `set -u`.
   local root="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
   local src="$root/native/session-transfer-client"
-  [ -d "$src" ] || { warn "session-transfer client sources missing at $src; skipping"; return 0; }
-  require_cmd go
+  if [ ! -d "$src" ]; then
+    warn "session-transfer client sources missing at $src; skipping"
+    native_degraded_note optional session-transfer
+    return 0
+  fi
+  # go is only needed for this optional component: warn instead of dying so a
+  # host without a Go toolchain can still produce a usable app tree.
+  if ! command -v go >/dev/null 2>&1; then
+    warn "go not found; cannot build the session-transfer client"
+    native_degraded_note optional session-transfer
+    return 0
+  fi
 
   local goos="linux"
   local goarch
   case "$arch" in
     x64|amd64) goarch="amd64" ;;
-    *) warn "session-transfer client: unsupported arch '$arch'; skipping"; return 0 ;;
+    *) warn "session-transfer client: unsupported arch '$arch'; skipping"
+       native_degraded_note optional session-transfer; return 0 ;;
   esac
 
   local out_dir="$res_dir/session-transfer/linux-$arch"
@@ -147,6 +172,7 @@ native_build_session_transfer_client() {
       -o "$binary" . ) >"$work/build.log" 2>&1 || rc=$?
   if [ $rc -ne 0 ] || [ ! -x "$binary" ]; then
     warn "session-transfer client build failed (see $work/build.log); session handoff transfers will be unavailable"
+    native_degraded_note optional session-transfer
     rm -f "$binary"
     rm -rf "$work"
     return 0

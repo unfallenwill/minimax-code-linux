@@ -96,8 +96,16 @@ dmg_detect_electron() {
   if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
     info "Detected Electron: $v"; echo "$v"; return 0
   fi
-  warn "Could not detect Electron from framework plist; using fallback $MMX_ELECTRON_FALLBACK"
-  echo "$MMX_ELECTRON_FALLBACK"
+  # Pairing the payload with the wrong Electron runtime yields an app that
+  # starts and then fails in confusing ways (ABI mismatch, missing APIs), so a
+  # silent fallback to a hard-coded version is worse than failing the build.
+  # MMX_ELECTRON_FALLBACK is empty by default; set it explicitly to override.
+  if [ -n "${MMX_ELECTRON_FALLBACK:-}" ]; then
+    warn "Could not detect Electron from framework plist; using MMX_ELECTRON_FALLBACK=$MMX_ELECTRON_FALLBACK"
+    echo "$MMX_ELECTRON_FALLBACK"
+    return 0
+  fi
+  die "Could not detect the Electron version from $plist (upstream layout changed?). Set MMX_ELECTRON_FALLBACK=<version> to build anyway."
 }
 
 # Read the app's marketing version, e.g. 3.0.43.

@@ -51,6 +51,16 @@ mkdir -p "$DIST" "$BUILD/scripts"
 info "==> Building app (arch=$ARCH) from $DMG"
 "$ROOT/install.sh" --dmg "$DMG" --install-dir "$PAYLOAD"
 
+# ---- Degraded native features ----------------------------------------------
+# install.sh records every native module it could not provide for Linux in
+# build-info.json. A degraded CRITICAL feature (better-sqlite3, node-pty,
+# @napi-rs/keyring) means the packaged app is broken at runtime, so refuse to
+# publish it unless the caller explicitly opts in.
+if [ "${MMX_ALLOW_DEGRADED:-0}" != 1 ]; then
+  assert_no_critical_degradation "$PAYLOAD/build-info.json" \
+    || die "refusing to package a build with degraded critical native features (set MMX_ALLOW_DEGRADED=1 to override)"
+fi
+
 # ---- Version ----------------------------------------------------------------
 if [ -z "$PRODUCT_VERSION" ]; then
   PRODUCT_VERSION="$(node -e "console.log(require('$PAYLOAD/build-info.json').upstream_version)")"

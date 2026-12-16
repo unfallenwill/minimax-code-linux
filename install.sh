@@ -144,14 +144,25 @@ if [ -f "$STAGING/resources/resources/pptx-core/runtime.json" ]; then
 else
   warn "missing: resources/pptx-core/runtime.json (pptx rendering will be disabled)"
 fi
+# The agent runtime itself is pure JS inside app.asar. A missing package means
+# the extraction went wrong, which is a broken build rather than a feature loss.
+if [ -d "$STAGING/resources/app/node_modules/@mavis/local-runtime" ] \
+   || [ -d "$STAGING/resources/app/node_modules/@mavis/local-runtime-v2" ]; then
+  info "  present: @mavis/local-runtime"
+else
+  warn "missing: @mavis/local-runtime in resources/app/node_modules (agent runtime absent)"
+fi
 
 GUI_ROOT="$STAGING/resources/app"
 
 info "==> Processing native modules (GUI)"
+# Order matters:
+#   1. install the Linux platform packages / build the addons,
+#   2. sweep for bundled darwin/win32 directories that still have no Linux
+#      counterpart (the sweep must still see the directories step 3 deletes),
+#   3. strip the darwin/win32 residue and stub the macOS-only permission addon.
 native_swap_screenshots     "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 native_install_better_sqlite3 "$GUI_ROOT" "$ELECTRON_VERSION" "$MMX_NPM_ARCH"
-native_strip_macos          "$GUI_ROOT/node_modules"
-native_stub_mac_permissions "$GUI_ROOT/node_modules"
 # Add the Linux-native platform packages that the DMG omits: @mariozechner/clipboard
 # and @vscode/ripgrep only ship darwin subpackages, and node-pty has no Linux
 # prebuilds at all in the upstream asar. Pull each from npm, pinned to whatever
@@ -160,23 +171,49 @@ native_install_mariozechner_clipboard "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 native_install_vscode_ripgrep         "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 native_install_node_pty_linux         "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH" "$ELECTRON_VERSION"
 # @napi-rs/keyring (model-access credential storage) and esbuild (plugin
-# workspace compilation) also ship darwin-only platform packages in 3.1.24;
+# workspace compilation) also ship darwin-only platform packages;
 # both have no runtime fallback, so fetch the Linux packages here.
 native_install_napi_keyring           "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 native_install_esbuild_linux          "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
+# @ubjs/node (uniffi N-API runtime backend) ships only its darwin platform
+# package in the DMG.
+native_install_ubjs_node              "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 # The DMG ships only @trycua/cua-driver-darwin-*, but upstream also publishes a
-# Linux build of the same driver. Pull it from npm so the computer-use skill can
-# load its native library instead of missing it entirely. It runs BEFORE the
-# sweep below so the sweep sees the Linux package and stays quiet.
+# Linux build of the same driver. Computer Use itself stays unsupported on Linux
+# (the app gates component discovery on darwin/win32); the package is installed
+# so the missing-platform-package sweep stays quiet.
 native_install_cua_driver             "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
-# Build-time safety net: report any bundled darwin/win32 platform package that
-# still has no Linux counterpart, instead of failing silently at runtime.
-native_warn_missing_linux_platform_pkgs "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
 
 info "==> Replacing bundled agent binaries for Linux"
 # session-transfer ships as a darwin-x64 Mach-O binary with no Linux equivalent
 # upstream; build our own so session handoff can transfer sessions on Linux.
 native_build_session_transfer_client "$STAGING/resources/resources" "$MMX_NPM_ARCH"
+if [ -x "$STAGING/resources/resources/session-transfer/linux-$MMX_NPM_ARCH/mavis-session-transfer-client" ]; then
+  info "  present: resources/session-transfer/linux-$MMX_NPM_ARCH client"
+else
+  warn "missing: Linux session-transfer client (session handoff transfers will be unavailable)"
+fi
+
+info "==> Auditing bundled platform packages"
+# Build-time safety net: report any bundled darwin/win32 platform package or
+# prebuild directory that still has no Linux counterpart, instead of failing
+# silently at runtime. Runs BEFORE the strip stage so the darwin directories
+# are still there to be reported.
+native_warn_missing_linux_platform_pkgs "$GUI_ROOT/node_modules" "$MMX_NPM_ARCH"
+native_warn_missing_linux_resources     "$STAGING/resources/resources" "$MMX_NPM_ARCH"
+
+info "==> Stripping macOS/Windows-only payloads"
+# node_modules only: resources/resources holds manifest-validated embedded
+# resources (mcode-tools declares its win32 native payloads), so deleting
+# "dead" foreign-platform directories there breaks startup. See
+# scripts/lib_native_strip.sh for the details.
+native_strip_macos            "$GUI_ROOT/node_modules"
+native_stub_mac_permissions   "$GUI_ROOT/node_modules"
+
+if [ "${MMX_STRICT_NATIVE:-0}" = 1 ]; then
+  assert_no_critical_degradation \
+    || die "MMX_STRICT_NATIVE=1: refusing to continue with degraded critical native features"
+fi
 
 info "==> Installing Linux Electron $ELECTRON_VERSION (linux-$MMX_ELECTRON_ARCH)"
 electron_install "$ELECTRON_VERSION" "$MMX_ELECTRON_ARCH" "$STAGING"
@@ -187,6 +224,9 @@ cp "$SCRIPT_DIR/launcher/start.sh.template" "$STAGING/start.sh"
 chmod +x "$STAGING/start.sh" "$STAGING/electron" 2>/dev/null || true
 
 info "==> Writing build-info.json"
+# degraded_features records every native module that could not be provided for
+# Linux (see native_degraded_note); packaging/build.sh refuses to publish a
+# package when one of them is critical.
 cat > "$STAGING/build-info.json" <<EOF
 {
   "product": "MiniMax Code",
@@ -194,9 +234,14 @@ cat > "$STAGING/build-info.json" <<EOF
   "electron_version": "$ELECTRON_VERSION",
   "target_arch": "linux-$MMX_ELECTRON_ARCH",
   "app_id": "$MMX_APP_ID",
-  "unofficial": true
+  "unofficial": true,
+  "degraded_features": [
+$(native_degraded_json)
+  ]
 }
 EOF
+node -e 'require(process.argv[1])' "$STAGING/build-info.json" \
+  || die "build-info.json is not valid JSON"
 
 info "==> Publishing staged build -> $FINAL_DIR"
 publish_staged_dir "$STAGING" "$FINAL_DIR" \

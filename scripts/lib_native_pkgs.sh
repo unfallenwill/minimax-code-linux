@@ -5,6 +5,12 @@
 # the Linux package is already present, and degrades to a warning (never a
 # hard failure) when the fetch fails.
 #
+# A failed fetch is additionally recorded through native_degraded_note
+# (lib_common.sh): "critical" for modules with no runtime fallback
+# (@napi-rs/keyring), "optional" for the rest. install.sh writes the list into
+# build-info.json and packaging/build.sh refuses to publish a build with a
+# degraded critical feature.
+#
 # Shared helpers:
 #   _native_pkg_version   read a package's version from its package.json
 #   _native_fetch_pkg     `npm pack` + extract into place, atomically enough
@@ -13,6 +19,13 @@
 # Companion modules: lib_native_strip.sh (offline strip/stub) and
 # lib_native_build.sh (addons compiled from source).
 # shellcheck shell=bash
+
+# native_degraded_note lives in lib_common.sh; keep these installers usable
+# (degradation is then only logged, not recorded) if the library is sourced on
+# its own.
+if ! command -v native_degraded_note >/dev/null 2>&1; then
+  native_degraded_note() { printf '[warn] degraded: %s\n' "$*" >&2; }
+fi
 
 # Read the version of the npm package at <dir> from its package.json.
 # Echoes the version, or the empty string if it cannot be read.
@@ -61,6 +74,8 @@ native_swap_screenshots() {
   info "Installing $pkg@$ver ..."
   if _native_fetch_pkg "$pkg@$ver" "$nm/$pkg" "screenshot capture may be unavailable"; then
     info "Installed $pkg"
+  else
+    native_degraded_note optional node-screenshots
   fi
   return 0
 }
@@ -84,6 +99,8 @@ native_install_mariozechner_clipboard() {
   info "Installing $pkg@$ver ..."
   if _native_fetch_pkg "$pkg@$ver" "$nm/$pkg" "clipboard integration may be unavailable"; then
     info "Installed $pkg"
+  else
+    native_degraded_note optional "@mariozechner/clipboard"
   fi
   return 0
 }
@@ -105,6 +122,8 @@ native_install_vscode_ripgrep() {
   info "Installing $pkg@$ver ..."
   if _native_fetch_pkg "$pkg@$ver" "$nm/$pkg" "ripgrep-based search may be unavailable"; then
     info "Installed $pkg"
+  else
+    native_degraded_note optional "@vscode/ripgrep"
   fi
   return 0
 }
@@ -149,6 +168,9 @@ native_install_napi_keyring() {
     rm -rf "$dir"
     warn "$pkg contains no *.node binary; model-access credential storage will be unavailable"
   fi
+  # No fallback exists: without this package the model-access credential store
+  # throws secret_store_unavailable at runtime.
+  native_degraded_note critical "@napi-rs/keyring"
   return 0
 }
 
@@ -183,68 +205,130 @@ native_install_esbuild_linux() {
       fi
       rm -rf "$dir"
       warn "could not mark $pkg/bin/esbuild executable; plugin workspace compilation will be unavailable"
+      native_degraded_note optional esbuild
       return 0
     fi
     rm -rf "$dir"
     warn "$pkg is missing bin/esbuild; plugin workspace compilation will be unavailable"
   fi
+  native_degraded_note optional esbuild
   return 0
 }
 
-# Build-time safety net: warn about bundled platform packages that have no
-# Linux counterpart, instead of failing silently at runtime. Upstream prunes
-# optionalDependencies to the macOS host, so every new native dependency shows
-# up here as a `*-darwin-*` / `*-win32-*` sibling with no `*-linux-<arch>` one.
+# Install the Linux platform package for @ubjs/node (the N-API runtime backend
+# of uniffi-bindgen-react-native). The DMG bundles the JS-only main package
+# plus @ubjs/node-darwin-x64 only, and the main package resolves its native
+# binding by platform, so without @ubjs/node-linux-<arch>-<libc> every
+# uniffi-backed binding fails to load. Upstream publishes all platforms as
+# optionalDependencies of the main package; pin to the bundled version.
+# $1 = node_modules dir, $2 = npm arch (x64)
+native_install_ubjs_node() {
+  local nm="$1" arch="$2"
+  local main="$nm/@ubjs/node"
+  [ -d "$main" ] || { info "no @ubjs/node in $nm; skipping"; return 0; }
+
+  local ver
+  ver="$(_native_pkg_version "$main")"
+  [ -n "$ver" ] || ver="0.31.0-3"
+
+  local libc="${MMX_LIBC:-gnu}"
+  local pkg="node-linux-${arch}-${libc}"
+  local dir="$nm/@ubjs/$pkg"
+  if _native_has_node_file "$dir"; then
+    info "@ubjs/$pkg already present"; return 0
+  fi
+
+  info "Installing @ubjs/$pkg@$ver (uniffi N-API runtime) ..."
+  if _native_fetch_pkg "@ubjs/$pkg@$ver" "$dir" "uniffi-backed bindings will be unavailable"; then
+    if _native_has_node_file "$dir"; then
+      info "Installed @ubjs/$pkg"
+      return 0
+    fi
+    rm -rf "$dir"
+    warn "@ubjs/$pkg contains no *.node binary; uniffi-backed bindings will be unavailable"
+  fi
+  native_degraded_note optional "@ubjs/node"
+  return 0
+}
+
+# Build-time safety net: warn about bundled platform packages and prebuild
+# directories that have no Linux counterpart, instead of failing silently at
+# runtime. Upstream prunes optionalDependencies to the macOS host, so every
+# new native dependency shows up here as a `*-darwin-*` / `*-win32-*` sibling
+# with no `*-linux-<arch>` one.
 #
-# For each directory node_modules/@<scope>/<name> whose <name> contains a
-# `darwin` or `win32` segment, the package prefix is
-# `@<scope>/<everything before that segment>`; when nothing precedes the
-# segment the prefix is the scope itself (`@esbuild/darwin-x64` -> `@esbuild`,
-# whose Linux counterpart is `@esbuild/linux-x64`). A prefix is reported once
-# when neither `<base>-linux-<arch>` nor `<base>-linux-<arch>-<libc>` exists
-# for libc in gnu/musl. The TARGET arch is used, never the arch in the
-# directory name. Never fails the build.
+# The sweep is generic: it walks <root> (up to 6 levels deep) and reports every
+# directory whose name carries a `darwin`/`win32` segment and whose sibling
+# `<base>-linux-<arch>` / `<base>-linux-<arch>-<libc>` (libc in gnu/musl) does
+# not exist. That covers scoped packages (`@esbuild/darwin-x64` ->
+# `@esbuild/linux-x64`), unscoped packages (`node-screenshots-darwin-x64` ->
+# `node-screenshots-linux-x64-gnu`), per-package prebuild directories
+# (`bare-url/prebuilds/darwin-x64` -> `bare-url/prebuilds/linux-x64`) and
+# vendored native dirs (`@earendil-works/pi-tui/native/darwin`). The TARGET
+# arch is used, never the arch in the directory name, and each prefix is
+# reported at most once. Never fails the build.
+#   _native_scan_foreign_dirs <root> <arch> <label>
+_native_scan_foreign_dirs() {
+  local root="$1" arch="$2" label="$3"
+  [ -d "$root" ] || return 0
+  local -a args=()
+  mapfile -t args < <(_native_foreign_dir_args)
+  local seen=" " dir parent parent_rel name rest seg head found ok candidate libc prefix rel
+  while IFS= read -r -d '' dir; do
+    [ "$dir" != "$root" ] || continue
+    name="${dir##*/}"
+    parent="${dir%/*}"
+    # Split <name> on '-' and stop at the first darwin/win32 segment.
+    head=""; found=0; rest="$name"
+    while [ -n "$rest" ]; do
+      case "$rest" in
+        *-*) seg="${rest%%-*}"; rest="${rest#*-}" ;;
+        *)   seg="$rest"; rest="" ;;
+      esac
+      if [ "$seg" = darwin ] || [ "$seg" = win32 ]; then found=1; break; fi
+      head="${head:+$head-}$seg"
+    done
+    [ "$found" -eq 1 ] || continue
+
+    parent_rel="${parent#"$root"}"
+    parent_rel="${parent_rel#/}"
+    if [ -n "$parent_rel" ]; then
+      prefix="$parent_rel${head:+/$head}"
+    else
+      [ -n "$head" ] || continue
+      prefix="$head"
+    fi
+    case "$seen" in *" $prefix "*) continue ;; esac
+    seen="$seen$prefix "
+
+    ok=0
+    for libc in gnu musl; do
+      # <head> carries no trailing '-', so re-add the separator when present;
+      # an empty head (e.g. @esbuild/darwin-x64) yields @esbuild/linux-<arch>.
+      for candidate in "${head:+$head-}linux-${arch}" "${head:+$head-}linux-${arch}-${libc}"; do
+        if [ -d "$parent/$candidate" ]; then ok=1; fi
+      done
+    done
+    if [ "$ok" -eq 1 ]; then continue; fi
+    rel="${dir#"$root"}"
+    rel="${rel#/}"
+    warn "no Linux $label for $prefix (found $rel); features that need it will be unavailable on Linux"
+  done < <(find "$root" -maxdepth 6 "${args[@]}" -prune -print0 2>/dev/null || true)
+  return 0
+}
+
+# Sweep a node_modules tree for platform packages without a Linux counterpart.
 # $1 = node_modules dir, $2 = npm arch (x64)
 native_warn_missing_linux_platform_pkgs() {
-  local nm="$1" arch="$2"
-  [ -d "$nm" ] || return 0
-  local seen=" " scope_dir scope dir name rest seg head found ok candidate libc prefix
+  _native_scan_foreign_dirs "$1" "$2" "platform package"
+}
 
-  for scope_dir in "$nm"/@*; do
-    [ -d "$scope_dir" ] || continue
-    scope="${scope_dir##*/}"
-    for dir in "$scope_dir"/*; do
-      [ -d "$dir" ] || continue
-      name="${dir##*/}"
-      # Split <name> on '-' and stop at the first darwin/win32 segment.
-      head=""; found=0; rest="$name"
-      while [ -n "$rest" ]; do
-        case "$rest" in
-          *-*) seg="${rest%%-*}"; rest="${rest#*-}" ;;
-          *)   seg="$rest"; rest="" ;;
-        esac
-        if [ "$seg" = darwin ] || [ "$seg" = win32 ]; then found=1; break; fi
-        head="${head:+$head-}$seg"
-      done
-      [ "$found" -eq 1 ] || continue
-
-      if [ -n "$head" ]; then prefix="$scope/$head"; else prefix="$scope"; fi
-      case "$seen" in *" $prefix "*) continue ;; esac
-      seen="$seen$prefix "
-
-      ok=0
-      for libc in gnu musl; do
-        # <head> carries no trailing '-', so re-add the separator when present;
-        # an empty head (e.g. @esbuild/darwin-x64) yields @esbuild/linux-<arch>.
-        for candidate in "${head:+$head-}linux-${arch}" "${head:+$head-}linux-${arch}-${libc}"; do
-          if [ -d "$nm/$scope/$candidate" ]; then ok=1; fi
-        done
-      done
-      if [ "$ok" -eq 1 ]; then continue; fi
-      warn "no Linux platform package for $prefix (found $scope/$name); features that need it will be unavailable on Linux"
-    done
-  done
-  return 0
+# Sweep the mirrored runtime resources (resources/resources), where the DMG
+# ships platform payload directories too (session-transfer/darwin-x64,
+# computer-use/<version>/darwin-x64, mcode-tools/native/win32-*).
+# $1 = resources/resources dir, $2 = npm arch (x64)
+native_warn_missing_linux_resources() {
+  _native_scan_foreign_dirs "$1" "$2" "build"
 }
 
 # Install the Linux Cua Driver native package used by the computer-use skill.
@@ -277,7 +361,7 @@ native_install_cua_driver() {
   fi
 
   info "Installing @trycua/$pkg@$ver (computer-use native driver) ..."
-  local work
+  local work ok=0
   work="$(mktemp -d)"
   if _native_fetch_pkg "@trycua/$pkg@$ver" "$work/package" "computer-use will be unavailable"; then
     if [ -f "$work/package/libcua_driver_sdk.so" ] && [ -f "$work/package/cua_driver_node_runtime.node" ]; then
@@ -285,10 +369,16 @@ native_install_cua_driver() {
       cp -a "$work/package/." "$dir/"
       chmod 0755 "$dir/libcua_driver_sdk.so" "$dir/cua_driver_node_runtime.node"
       info "@trycua/$pkg installed"
+      ok=1
     else
       warn "@trycua/$pkg tarball is missing the expected native files"
     fi
   fi
   rm -rf "$work"
+  # Computer Use is not supported on Linux (the app gates its component
+  # discovery on darwin/win32), so a missing driver only costs dead weight.
+  if [ "$ok" -ne 1 ]; then
+    native_degraded_note optional "@trycua/cua-driver"
+  fi
   return 0
 }

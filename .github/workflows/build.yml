@@ -62,7 +62,19 @@ jobs:
             gh workflow run build.yml -R "${{ github.repository }}" -f version="${ver}"
           fi
 
+  test:
+    # Offline regression suite (no DMG, no network, no GUI). Runs on every
+    # event so a red suite blocks packaging instead of shipping.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Run the offline test suite
+        run: bash tests/run.sh
+
   build:
+    needs: test
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -83,7 +95,9 @@ jobs:
           curl -fsSL -o /tmp/7z.tar.xz "$SEVENZIP_URL"
           sudo tar -xJf /tmp/7z.tar.xz -C /usr/local/bin 7zz
           7zz >/dev/null
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          # Pinned: an nfpm release that changes the dependency rendering would
+          # silently change what we publish.
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Resolve DMG URL

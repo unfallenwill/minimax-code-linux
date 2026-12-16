@@ -32,17 +32,25 @@ rpm:
 
 overrides:
   deb:
+    # Three of these were renamed by Debian's 64-bit time_t (t64) transition:
+    # Ubuntu 24.04+ / Debian trixie+ no longer carry the pre-t64 names, so a
+    # package depending only on them cannot be installed there. Alternatives
+    # keep the package installable on both old and new releases.
     depends:
-      - libgtk-3-0
+      - libgtk-3-0 | libgtk-3-0t64
       - libnotify4
       - libnss3
       - libxss1
       - libxtst6
-      - libasound2
+      - libasound2 | libasound2t64
       - libsecret-1-0
-      - libatspi2.0-0
+      - libatspi2.0-0 | libatspi2.0-0t64
       - libgbm1
       - xdg-utils
+  # Fedora/RHEL library names. Other rpm distributions rename some of these
+  # (openSUSE ships libnotify4 and libXtst6-style names), so the .rpm is only
+  # claimed to work on Fedora/RHEL; installing it elsewhere needs --nodeps or
+  # manually installed equivalents.
   rpm:
     depends:
       - gtk3

@@ -25,12 +25,18 @@ Download the files for your distribution and architecture from
 [Releases](../../releases) (tagged `minimax-code-v<version>`), then:
 
 ```bash
-# Debian / Ubuntu / Mint / Pop!_OS
+# Debian / Ubuntu / Mint / Pop!_OS (pre- and post-t64 releases)
 sudo apt install ./minimax-code_3.0.43_amd64.deb
 
-# Fedora / RHEL / openSUSE
+# Fedora / RHEL
 sudo dnf install ./minimax-code-3.0.43.x86_64.rpm
 ```
+
+The `.deb` declares alternatives for the three libraries Debian renamed in the
+64-bit `time_t` (t64) transition, so it installs on both old and new releases.
+The `.rpm` dependency names follow Fedora/RHEL; on other rpm distributions
+(openSUSE, for example) some names differ, so install with `--nodeps` and make
+sure the equivalent libraries are present.
 
 Launch from your application menu, or run `minimax-code` in a terminal. Verify
 downloads against the `checksums_*.txt` file in each release.
@@ -65,9 +71,13 @@ record of what has been packaged. A build can also be triggered manually with
 
 ## Build locally
 
-Requirements: `curl`, `7z` (p7zip), `perl`, `python3`, `node`/`npm` (for
-`asar` and native-addon work), and [`nfpm`](https://github.com/goreleaser/nfpm)
-(`go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest`).
+Requirements: `curl`, **7-Zip >= 24.01** (`7zz`, or `7z` from p7zip —
+upstream DMGs are XZ-compressed and older p7zip builds cannot read them),
+`perl`, `python3`, `node`/`npm` (for `asar` and native-addon work), `g++` and
+`make` (node-pty), `go` (optional: the session-transfer client), and
+[`nfpm`](https://github.com/goreleaser/nfpm)
+(`go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2`, the version CI
+pins).
 
 ```bash
 # Produce a runnable Linux app tree from a local DMG (into build/minimax-code/):
@@ -107,18 +117,30 @@ failure and old-output preservation of the real scripts. See the header of
 
 1. **Extract** the macOS `.dmg` with `7z` (reads the UDIF/HFS+ format).
 2. **Detect** the Electron version from the app bundle's
-   `Electron Framework.framework` `Info.plist` (here, 38.3.0).
+   `Electron Framework.framework` `Info.plist` (42.11.16 for 3.1.27). A
+   failed detection aborts the build instead of falling back to a hard-coded
+   version; set `MMX_ELECTRON_FALLBACK=<version>` to override.
 3. **Extract** `Contents/Resources/app.asar` (the GUI) and merge in
    `app.asar.unpacked/` (the native addons that cannot live inside an asar).
    Mirror the rest of `Contents/Resources/` (mcode-tools, pptx-core,
    session-transfer, and other runtime resources).
-4. **Strip macOS-only** pieces (Squirrel updater, macOS permissions addon,
-   darwin screenshot addon). Native-addon handling lives in three focused
-   modules: `scripts/lib_native_strip.sh` (offline strip/stub),
+4. **Provide the Linux native modules**, then audit and strip the rest.
+   Native-addon handling lives in three focused modules:
    `scripts/lib_native_pkgs.sh` (Linux platform packages fetched from npm),
-   and `scripts/lib_native_build.sh` (addons compiled from source:
+   `scripts/lib_native_build.sh` (addons compiled from source:
    `better-sqlite3` against the Electron headers, `node-pty`'s `pty.node` +
-   `spawn-helper`, and the Go session-transfer client).
+   `spawn-helper`, and the Go session-transfer client), and
+   `scripts/lib_native_strip.sh` (offline strip/stub). A sweep warns about
+   every bundled darwin/win32 package or prebuild directory that still has no
+   Linux counterpart, then the strip stage deletes that residue in
+   `node_modules`. The mirrored runtime resources are only reported, never
+   stripped: they are manifest-validated embedded resources (mcode-tools declares
+   its win32 native payloads), and deleting them breaks startup.
+   A module that cannot be provided is recorded in
+   `build-info.json#degraded_features`; a degraded **critical** module
+   (`better-sqlite3`, `node-pty`, `@napi-rs/keyring`) makes
+   `packaging/build.sh` refuse to publish unless `MMX_ALLOW_DEGRADED=1` is set
+   (`MMX_STRICT_NATIVE=1` fails `install.sh` itself).
 5. **Download** the official Linux Electron runtime of the detected version
    (cached and CRC-validated) and place the converted payload under
    `resources/app/`.
@@ -127,6 +149,16 @@ failure and old-output preservation of the real scripts. See the header of
    their checksums exist).
 
 See [the implementation plan](docs) (and the in-tree scripts) for details.
+
+## Known limitations
+
+- **Computer Use is not available on Linux.** The app gates its component
+  discovery and packaged-component preparation on darwin/win32 in both the main
+  process and the utility subprocess, so the feature cannot be enabled by
+  packaging. The Linux `@trycua/cua-driver` package is still installed so the
+  build-time audit stays quiet.
+- **The `.rpm` targets Fedora/RHEL** (see the install notes above).
+- The packages are **x86-64 only**.
 
 ## Disclaimer & license
 
