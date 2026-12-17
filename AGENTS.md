@@ -40,8 +40,14 @@ PRODUCT_VERSION=3.0.43 ARCH=x64 DMG="MiniMax Code-3.0.43.dmg" ./packaging/build.
 fixture DMG/asar/Electron), covering the destructive boundaries, the staged
 publish, download validation, the native strip/sweep/install stages, the
 degradation bookkeeping, the required patches and repo cleanliness. CI runs it
-before every packaging build. There is no linter; end-to-end verification still
-means installing the produced package and launching the app.
+before every packaging build. `tests/smoke-launch.sh <payload-dir>` is the
+launch smoke test: it starts a built payload under a private Xvfb with an
+isolated `HOME`/`XDG_*` tree and fails unless the app reports
+`"outcome":"ready"` with `"failed_count":0` — the offline suite cannot catch a
+payload that builds but does not start (issue #7). It needs `Xvfb` and the app's
+runtime libraries, and kills only what it started. There is no linter;
+end-to-end verification still means installing the produced package and
+launching the app.
 
 ## CI
 
@@ -53,6 +59,10 @@ means installing the produced package and launching the app.
   the source of truth for "what has been packaged".
 - **test** (every event): runs `bash tests/run.sh`; the `build` job
   `needs: test`, so a red suite blocks packaging.
+- **build** (`workflow_dispatch` only): after `packaging/build.sh` it runs
+  `tests/smoke-launch.sh build/payload`, which must reach the app's own
+  `outcome: ready` / `failed_count: 0`; a failure fails the job, so `release`
+  (`needs: build`) never publishes a payload that does not start.
 - **workflow_dispatch**: builds one arch for one version (`version` + `arch` +
   optional `dmg_url`), uploads to a `minimax-code-v<version>` release.
 - **keepalive.yml**: weekly no-op commit so GitHub does not disable the cron.
