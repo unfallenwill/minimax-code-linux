@@ -113,6 +113,25 @@ Regression tests for the destructive boundaries above. They run fully offline
 failure and old-output preservation of the real scripts. See the header of
 [`tests/run.sh`](tests/run.sh) for the covered scenarios.
 
+## Launch smoke test
+
+```bash
+./tests/smoke-launch.sh build/payload    # or any install.sh output directory
+```
+
+The offline suite asserts on files; this one proves the built payload actually
+starts. It launches the payload under a private Xvfb with an isolated
+`HOME`/`XDG_*` tree and waits for the app's own
+`[Lifecycle] Startup timings {"outcome":"ready", … "failed_count":0}` line.
+Anything else fails — `ready_degraded`, a missing line, or a process that exits
+early — and only that line is asserted, because a healthy start still prints
+dbus and GPU errors on stderr. It needs `Xvfb` plus the app's runtime libraries,
+signals only what it started, and never touches a desktop session running on the
+same machine. CI runs it in the `build` job right after packaging, so a payload
+that does not start is never published. Knobs: `SMOKE_TIMEOUT` (default 180s),
+`SMOKE_DISPLAY`, `SMOKE_KEEP=1` — see the header of
+[`tests/smoke-launch.sh`](tests/smoke-launch.sh).
+
 ## How it works (conversion pipeline)
 
 1. **Extract** the macOS `.dmg` with `7z` (reads the UDIF/HFS+ format).

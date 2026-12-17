@@ -92,6 +92,18 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq perl file python3 unzip xz-utils
+          # GUI runtime for the launch smoke test (tests/smoke-launch.sh):
+          # Xvfb plus the libraries the packaged app needs at runtime. The t64
+          # suffixes exist on Ubuntu 24.04+; fall back to the plain names.
+          pkgs="xvfb libnss3 libgbm1 libsecret-1-0 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libpango-1.0-0 libcairo2 at-spi2-core xdg-utils"
+          for base in libgtk-3-0 libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 libatspi2.0-0; do
+            if apt-cache show "${base}t64" >/dev/null 2>&1; then
+              pkgs="$pkgs ${base}t64"
+            else
+              pkgs="$pkgs ${base}"
+            fi
+          done
+          sudo apt-get install -y -qq $pkgs
           curl -fsSL -o /tmp/7z.tar.xz "$SEVENZIP_URL"
           sudo tar -xJf /tmp/7z.tar.xz -C /usr/local/bin 7zz
           7zz >/dev/null
@@ -122,6 +134,11 @@ jobs:
           PRODUCT_VERSION: ${{ inputs.version }}
           DMG_URL: ${{ steps.dmg.outputs.url }}
         run: ./packaging/build.sh
+
+      # The offline suite asserts on files; this proves the payload starts. A
+      # failure here fails the job, so `release` (needs: build) never runs.
+      - name: Launch smoke test
+        run: ./tests/smoke-launch.sh build/payload
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
