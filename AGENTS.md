@@ -178,10 +178,20 @@ longer matches fails the build instead of shipping an unpatched app.
 3. Login / onboarding window factories: `resizable: false` -> `true`
    (non-resizable windows cannot be maximized on Linux). Scoped to those two
    factories so unrelated fixed-size windows are untouched.
-4. Tray: replace `setContextMenu(null)` + `right-click` handler with
-   `setContextMenu(createContextMenu())`. Under StatusNotifierItem (GNOME
-   AppIndicator, native KDE) the shell renders the tray menu itself and never
-   forwards right-click, so without `setContextMenu` no menu appears at all.
+4. Tray: replace `setContextMenu(null)` + `right-click` handler with a
+   single `setContextMenu(t.__mmxTrayMenu)` per tray instance and **no**
+   `popUpContextMenu`. Under StatusNotifierItem (GNOME AppIndicator, native
+   KDE) the shell renders the tray menu itself, so `setContextMenu(null)`
+   means no menu at all - but keeping the right-click popup is worse: the host
+   forwards right-click, the app pops up a second menu and re-exports its DBus
+   objects on already-exported paths ("... is already exported"), the item dies
+   ("Method is no longer available") and the menu clicks reach nothing. The
+   "once per tray" guard keeps `refreshTrayMenu()` (language change) from
+   re-exporting the DBusMenu; tray labels therefore only follow a language
+   change after a restart.
+   Residual risk: the screenshot/recording fallback creates a **second** Tray
+   (`tray2`), which Chromium exports on the same `/StatusNotifierItem` path -
+   the same collision can break the tray menu after a capture session.
 5. `package.json`: rewrite `"name": "@mmx-agent/electron"` to the package id
    (default `minimax-code`). This is the only lever for the Wayland `app_id` /
    X11 `WM_CLASS`, which locks at process startup from `package.json#name`.

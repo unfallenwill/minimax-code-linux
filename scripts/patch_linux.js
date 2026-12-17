@@ -142,16 +142,43 @@ patchFile(BUNDLE, [
 
 // 4) Tray context menu. Upstream avoids setContextMenu (it intercepts
 //    left-click on macOS) and instead binds `right-click` to popUpContextMenu.
-//    That breaks on Linux: under StatusNotifierItem (AppIndicator on GNOME,
-//    native on KDE) the shell renders the tray menu itself and never forwards
-//    right-click to the app, so with setContextMenu(null) no menu appears at
-//    all. This is a Linux-only package, so register the menu via
-//    setContextMenu; left-click still fires 'click' (bring-to-front).
+//    Neither half works on Linux under StatusNotifierItem (AppIndicator on
+//    GNOME, native on KDE):
+//
+//    a) With setContextMenu(null) the shell has no DBusMenu to render, so no
+//       menu appears at all. The menu has to be registered with
+//       setContextMenu so the host owns it.
+//    b) Keeping the right-click handler is worse than useless: the host DOES
+//       forward right-click (org.kde.StatusNotifierItem.ContextMenu), so the
+//       app pops up a second, self-built menu and re-exports its DBus objects
+//       on the paths that are already exported. Chromium logs
+//       "org.kde.StatusNotifierItem.* / com.canonical.dbusmenu.* is already
+//       exported" and the item dies: every property read answers
+//       "Method is no longer available", the shell keeps rendering the menu
+//       from its cached layout, and clicks reach nothing. That is exactly the
+//       "menu pops up but clicking does nothing" report.
+//
+//    So: register the menu once per tray instance and drop the right-click
+//    popup. "Once" matters because refreshTrayMenu() re-applies this function
+//    (language change); building a new Menu every time would re-export the
+//    DBusMenu the same way. A language change therefore only updates the tray
+//    labels after a restart. Left-click still fires 'click' (bring-to-front).
 patchFile(BUNDLE, [
-  ["tray: setContextMenu so the Linux shell renders the menu",
-   /(\n\s*)t\.setContextMenu\(null\);/,
-   "$1t.setContextMenu(createContextMenu());",
-   /t\.setContextMenu\(createContextMenu\(\)\);/],
+  ["tray: register the menu once and drop the right-click popup (the SNI host owns the menu)",
+   /function applyTrayBehavior\(t\) \{\s*t\.removeAllListeners\("click"\);\s*t\.removeAllListeners\("right-click"\);\s*t\.removeAllListeners\("double-click"\);\s*t\.setContextMenu\(null\);\s*t\.on\("click", \(\) => \{\s*bringToFront\(\);\s*\}\);\s*t\.on\("right-click", \(\) => \{\s*t\.popUpContextMenu\(createContextMenu\(\)\);\s*\}\);\s*\}/,
+   'function applyTrayBehavior(t) {\n' +
+   '  t.removeAllListeners("click");\n' +
+   '  t.removeAllListeners("right-click");\n' +
+   '  t.removeAllListeners("double-click");\n' +
+   '  if (!t.__mmxTrayMenu) {\n' +
+   '    t.__mmxTrayMenu = createContextMenu();\n' +
+   '    t.setContextMenu(t.__mmxTrayMenu);\n' +
+   '  }\n' +
+   '  t.on("click", () => {\n' +
+   '    bringToFront();\n' +
+   '  });\n' +
+   '}',
+   /t\.__mmxTrayMenu/],
 ]);
 
 // 5) Login & onboarding windows are fixed-size on macOS (resizable: false). On

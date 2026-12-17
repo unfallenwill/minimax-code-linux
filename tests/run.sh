@@ -174,8 +174,10 @@ case_pipeline_success() {
                                     || { echo "unexpected main entry: $main_entry" >&2; return 1; }
   grep -q '__mmxLinuxElectron.app, "isPackaged"' "$app/resources/app/$main_entry" \
                                     || { echo "patch_linux did not patch the main entry" >&2; return 1; }
-  grep -q 'setContextMenu(createContextMenu())' "$app/resources/app/$main_entry" \
+  grep -q 't.setContextMenu(t.__mmxTrayMenu)' "$app/resources/app/$main_entry" \
                                     || { echo "patch_linux did not register the tray menu" >&2; return 1; }
+  ! grep -q 'popUpContextMenu' "$app/resources/app/$main_entry" \
+                                    || { echo "patch_linux left the right-click popup in place" >&2; return 1; }
   [ "$(grep -c 'resizable: true' "$app/resources/app/$main_entry")" -eq 2 ] \
                                     || { echo "patch_linux did not make login/onboarding resizable" >&2; return 1; }
   [ -f "$app/resources/resources/pptx-core/runtime.json" ] \
@@ -258,8 +260,10 @@ case_required_patches() {
   diff -r "$app" "$SBOX/patch-once" || return 1
   grep -q '"name": "minimax-code"' "$app/package.json" || { echo "package name not rewritten" >&2; return 1; }
   grep -q '__mmxLinuxElectron.app, "isPackaged"' "$b" || { echo "isPackaged guard missing" >&2; return 1; }
-  grep -q 'setContextMenu(createContextMenu())' "$b" || { echo "tray menu not registered" >&2; return 1; }
+  grep -q 't.setContextMenu(t.__mmxTrayMenu)' "$b" || { echo "tray menu not registered" >&2; return 1; }
   ! grep -q 'setContextMenu(null)' "$b" || { echo "tray still calls setContextMenu(null)" >&2; return 1; }
+  ! grep -q 'popUpContextMenu' "$b" || { echo "right-click popup left in place" >&2; return 1; }
+  grep -q 'if (!t.__mmxTrayMenu) {' "$b" || { echo "tray menu is not registered only once" >&2; return 1; }
   [ "$(grep -c 'resizable: true' "$b")" -eq 2 ] || { echo "expected exactly two resizable windows" >&2; return 1; }
   grep -q 'function createCaptureWindow() { return { resizable: false }; }' "$b" \
     || { echo "an unrelated fixed-size window was modified" >&2; return 1; }
