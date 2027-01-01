@@ -119,18 +119,22 @@ failure and old-output preservation of the real scripts. See the header of
 ./tests/smoke-launch.sh build/payload    # or any install.sh output directory
 ```
 
-The offline suite asserts on files; this one proves the built payload actually
-starts. It launches the payload under a private Xvfb with an isolated
-`HOME`/`XDG_*` tree and waits for the app's own
-`[Lifecycle] Startup timings {"outcome":"ready", … "failed_count":0}` line.
-Anything else fails — `ready_degraded`, a missing line, or a process that exits
-early — and only that line is asserted, because a healthy start still prints
-dbus and GPU errors on stderr. It needs `Xvfb` plus the app's runtime libraries,
-signals only what it started, and never touches a desktop session running on the
-same machine. CI runs it in the `build` job right after packaging, so a payload
-that does not start is never published. Knobs: `SMOKE_TIMEOUT` (default 180s),
-`SMOKE_DISPLAY`, `SMOKE_KEEP=1` — see the header of
-[`tests/smoke-launch.sh`](tests/smoke-launch.sh).
+CI runs [the launch test](tests/smoke-launch.sh) after packaging and before
+uploading artifacts. It requires Node.js, `timeout`, `Xvfb` and the app's
+runtime libraries. It uses a temporary home and private display.
+
+1. The bundled Electron opens an in-memory database with `better-sqlite3`,
+   runs a query and loads `node-pty` and `@napi-rs/keyring`. This catches
+   native failures that a signed-out launch can miss.
+2. The test launches the app and parses its first complete
+   `[Lifecycle] Startup timings` JSON record. It requires `outcome` to be
+   `ready`, `failed_count` to be zero and `blocked_count` to be zero when
+   present. Unrelated messages, including D-Bus and GPU warnings, are ignored.
+3. The main process must stay alive for five more seconds.
+
+`SMOKE_TIMEOUT` sets the wait for the lifecycle record (180 seconds by
+default). The native check has its own 30-second timeout. Use `SMOKE_DISPLAY`
+to select the virtual display or `SMOKE_KEEP=1` to retain the logs.
 
 ## How it works (conversion pipeline)
 

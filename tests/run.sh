@@ -32,12 +32,14 @@
 #   8. patch_linux.js: every required patch applies to the 3.1.27 bundle layout,
 #      re-runs are idempotent, and a missing file or a drifted pattern fails the
 #      build instead of shipping an unpatched app.
-#   9. The test run itself does not dirty the repository (git status snapshot).
+#   9. The launch checks reject broken native addons, invalid lifecycle records
+#      and processes that exit just after reporting ready, all without Xvfb.
+#  10. The test run itself does not dirty the repository (git status snapshot).
 set -u
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 
-for cmd in bash python3 node unzip mktemp; do
+for cmd in bash python3 node unzip mktemp timeout; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "tests: missing command: $cmd" >&2; exit 2; }
 done
 
@@ -64,7 +66,7 @@ assert_ok()  { [ "$1" -eq 0 ] && [ "$2" -eq 0 ]; }   # helper for command -v sty
 SBOX="$(mktemp -d /tmp/minimax-code-tests.XXXXXX)"
 trap 'rm -rf "$SBOX"' EXIT
 
-# Snapshot for Group 8: the test run itself must not dirty the repository.
+# Snapshot for the final check that the test run did not dirty the repository.
 REPO_STATUS_BEFORE="$(git -C "$ROOT" status --porcelain 2>/dev/null || true)"
 case_repo_untouched() {
   local now
@@ -922,9 +924,110 @@ run_case "7h Electron detection dies without a fallback, honours an explicit one
   case_electron_detection
 
 # ============================================================================
-# Group 8: the test run did not dirty the repository
+# Group 8: launch checks with a fixture Electron and no display
 # ============================================================================
-run_case "8  test run left the repository status unchanged" case_repo_untouched
+. "$ROOT/tests/lib_smoke.sh" || exit 2
+
+case_smoke_native() {
+  local app="$SBOX/smoke payload" log="$SBOX/native.log" pkg
+  local nm="$app/resources/app/node_modules"
+  mkdir -p "$nm/better-sqlite3" "$nm/node-pty" "$nm/@napi-rs/keyring"
+  cat > "$app/electron" <<'EOF'
+#!/bin/sh
+[ "$ELECTRON_RUN_AS_NODE" = 1 ] || exit 2
+exec node "$@"
+EOF
+  chmod +x "$app/electron"
+  echo 'exports.spawn = () => {};' > "$nm/node-pty/index.js"
+  echo 'exports.Entry = class {};' > "$nm/@napi-rs/keyring/index.js"
+  # Requiring the JS package succeeds even when opening the database fails.
+  cat > "$nm/better-sqlite3/index.js" <<'EOF'
+module.exports = class {
+  constructor(path) {
+    if (path !== ":memory:") throw Error("expected an in-memory database");
+    this.value = require("./binding");
+  }
+  prepare(sql) {
+    if (!/^SELECT 1/i.test(sql)) throw Error("expected a query");
+    return { get: () => ({ value: this.value }) };
+  }
+  close() {}
+};
+EOF
+  if smoke_check_native "$app" >"$log" 2>&1; then return 1; fi
+  grep -q "Cannot find module './binding'" "$log" || { cat "$log" >&2; return 1; }
+  echo 'module.exports = 0;' > "$nm/better-sqlite3/binding.js"
+  if smoke_check_native "$app" >"$log" 2>&1; then return 1; fi
+  echo 'module.exports = 1;' > "$nm/better-sqlite3/binding.js"
+  smoke_check_native "$app" || return 1
+  for pkg in node-pty @napi-rs/keyring; do
+    mv "$nm/$pkg/index.js" "$nm/$pkg/hidden.js" || return 1
+    if smoke_check_native "$app" >"$log" 2>&1; then return 1; fi
+    mv "$nm/$pkg/hidden.js" "$nm/$pkg/index.js" || return 1
+  done
+  # The interpreter itself must actually execute the probe.
+  printf '#!/bin/sh\nexit 0\n' > "$app/electron"
+  if smoke_check_native "$app" >"$log" 2>&1; then return 1; fi
+  grep -q 'did not confirm' "$log"
+}
+run_case "8a smoke probes SQLite at open and query time, plus PTY and keyring imports" case_smoke_native
+
+case_smoke_lifecycle() {
+  local file="$SBOX/lifecycle.log" invalid rc
+  local ready='{"outcome":"ready","failed_count":0}'
+  printf '%s\n' "[Other] Startup timings $ready" "echo [Lifecycle] Startup timings $ready" > "$file"
+  smoke_read_lifecycle "$file" 2>/dev/null; rc=$?
+  [ "$rc" -eq 3 ] || return 1
+  echo '[Lifecycle] Startup timings {"outcome":"ready_degraded","failed_count":1}' >> "$file"
+  smoke_read_lifecycle "$file" 2>/dev/null; rc=$?
+  [ "$rc" -eq 1 ] || return 1
+
+  for invalid in \
+    '{"outcome":"ready","failed_count":0' \
+    '{"outcome":"ready","failed_count":0} extra' \
+    '{"outcome":"ready","failed_count":"0"}' \
+    '{"outcome":"ready","failed_count":1,"nested":{"failed_count":0}}' \
+    '{"outcome":"ready","failed_count":0,"blocked_count":1}' \
+    '{"nested":{"outcome":"ready","failed_count":0}}'; do
+    echo "[Lifecycle] Startup timings $invalid" > "$file"
+    smoke_read_lifecycle "$file" 2>/dev/null; rc=$?
+    [ "$rc" -eq 1 ] || { echo "unexpected status $rc for $invalid" >&2; return 1; }
+  done
+
+  # A split write may already look like valid JSON before the newline arrives.
+  printf '[2027-01-02 00:17:28] [info]  [Lifecycle] Startup timings %s' \
+    '{"failed_count": 0, "blocked_count": 0, "outcome": "ready"}' > "$file"
+  smoke_read_lifecycle "$file" 2>/dev/null; rc=$?
+  [ "$rc" -eq 3 ] || return 1
+  printf '\n' >> "$file"
+  smoke_read_lifecycle "$file" || return 1
+}
+run_case "8b smoke parses complete lifecycle JSON and ignores unrelated logs" case_smoke_lifecycle
+
+case_smoke_exit() {
+  local file="$SBOX/crash.log" pid verdict rc
+  echo '[Lifecycle] Startup timings {"outcome":"ready","failed_count":0}' > "$file"
+  ( sleep 1; exit 42 ) &
+  pid=$!
+  smoke_wait_ready "$pid" "$file" 3 >"$SBOX/crash-check.log" 2>&1; verdict=$?
+  wait "$pid"; rc=$?
+  [ "$verdict" -eq 1 ] && [ "$rc" -eq 42 ] && grep -q 'exited' "$SBOX/crash-check.log"
+}
+run_case "8c smoke fails if the launcher exits just after ready" case_smoke_exit
+
+case_smoke_alive() {
+  local file="$SBOX/alive.log"
+  echo '[Other] Startup timings {"outcome":"ready","failed_count":0}' > "$file"
+  if smoke_wait_ready "$BASHPID" "$file" 1 2>/dev/null; then return 1; fi
+  echo '[Lifecycle] Startup timings {"outcome":"ready","failed_count":0}' >> "$file"
+  smoke_wait_ready "$BASHPID" "$file" 3
+}
+run_case "8d smoke times out without a lifecycle record and accepts a stable process" case_smoke_alive
+
+# ============================================================================
+# Group 9: the test run did not dirty the repository
+# ============================================================================
+run_case "9  test run left the repository status unchanged" case_repo_untouched
 
 # ============================================================================
 # Summary

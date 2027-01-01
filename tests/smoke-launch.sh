@@ -2,32 +2,23 @@
 # Launch smoke test for the staged payload produced by install.sh /
 # packaging/build.sh.
 #
-# Why this exists: the offline suite (tests/run.sh) only asserts on files. A
-# payload can build cleanly and still fail at runtime - a native addon that
+# A payload can build cleanly and still fail at runtime - a native addon that
 # cannot be dlopen'd, a missing runtime resource, or a patch applied to a file
 # that never executes (issue #7: the isPackaged pin sat in dist/main/index.js
 # while package.json#main runs dist/main/bundle/index.cjs, so every launch
-# settled on ready_degraded). This script launches the payload and waits for the
-# app's own lifecycle verdict, so a release cannot ship an app that does not
-# start.
+# settled on ready_degraded).
 #
-# Pass condition - the captured launcher output contains a
-#   [Lifecycle] Startup timings {...}
-# line whose JSON has BOTH `"outcome":"ready"` AND `"failed_count":0`.
-# Anything else fails: `ready_degraded`, a missing line, or a process that exits
-# before printing one. A broken payload normally keeps the process alive and
-# still opens the login window, so "the process is running" and "a window
-# appeared" are NOT readiness signals.
-#
-# Only that one line is asserted. A healthy start still prints dbus and GPU
-# ERROR lines (no system bus under Xvfb, software GL), so "no ERROR in the
-# output" must never be used as the pass condition.
+# Check the critical native addons with the payload's Electron, then require
+# a complete [Lifecycle] Startup timings JSON record reporting a clean ready
+# state. The launcher must stay alive for another five seconds. Unrelated
+# D-Bus and GPU warnings are common under Xvfb.
 #
 # Usage:
 #   tests/smoke-launch.sh <payload-dir>
 #
 # Env:
-#   SMOKE_TIMEOUT  seconds to wait for the lifecycle line (default 180)
+#   SMOKE_TIMEOUT  seconds to wait for the lifecycle line (default 180,
+#                  excludes the native check and the 5s observation period)
 #   SMOKE_DISPLAY  X display for the private Xvfb (default: first free :99..:109)
 #   SMOKE_KEEP     set to 1 to keep the temp tree (logs) for debugging
 #
@@ -47,6 +38,8 @@
 # behind), 2 usage or environment error.
 set -u
 
+. "$(dirname "${BASH_SOURCE[0]}")/lib_smoke.sh" || exit 2
+
 log() { printf 'smoke-launch: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 2; }
 
@@ -60,6 +53,9 @@ fi
 PAYLOAD="$(cd -- "$1" 2>/dev/null && pwd)" || die "payload directory not found: $1"
 [ -x "$PAYLOAD/start.sh" ] || die "no executable start.sh in $PAYLOAD"
 command -v Xvfb >/dev/null 2>&1 || die "Xvfb is required (Debian/Ubuntu: apt-get install xvfb)"
+for cmd in node timeout; do
+  command -v "$cmd" >/dev/null 2>&1 || die "$cmd is required"
+done
 
 TIMEOUT="${SMOKE_TIMEOUT:-180}"
 case "$TIMEOUT" in
@@ -176,7 +172,21 @@ export XDG_RUNTIME_DIR="$WORK/run"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 export DISPLAY="$DISPLAY_NUM"
-unset DBUS_SESSION_BUS_ADDRESS ELECTRON_RUN_AS_NODE
+unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY ELECTRON_RUN_AS_NODE NODE_PATH NODE_OPTIONS
+unset NAPI_RS_NATIVE_LIBRARY_PATH
+
+# ---- Critical native addons --------------------------------------------------
+log "payload: $PAYLOAD"
+if [ -f "$PAYLOAD/build-info.json" ]; then
+  log "build-info: $(tr -d '\n' <"$PAYLOAD/build-info.json" | tr -s ' ' | cut -c1-220)"
+fi
+if smoke_check_native "$PAYLOAD" >"$WORK/native.log" 2>&1; then
+  log "native checks passed (SQLite query, node-pty and keyring imports)"
+else
+  log "FAIL: critical native addon check exited with status $? (better-sqlite3, node-pty, @napi-rs/keyring)"
+  cat "$WORK/native.log" >&2
+  exit 1
+fi
 
 # ---- Private Xvfb ------------------------------------------------------------
 Xvfb "$DISPLAY_NUM" -screen 0 1280x800x24 -nolisten tcp >"$XVFB_LOG" 2>&1 &
@@ -192,10 +202,6 @@ done
 [ -e "$SOCKET" ] || die "Xvfb did not come up on $DISPLAY_NUM"
 
 # ---- Launch ------------------------------------------------------------------
-log "payload: $PAYLOAD"
-if [ -f "$PAYLOAD/build-info.json" ]; then
-  log "build-info: $(tr -d '\n' <"$PAYLOAD/build-info.json" | tr -s ' ' | cut -c1-220)"
-fi
 log "launching start.sh on $DISPLAY_NUM (timeout ${TIMEOUT}s, HOME=$HOME)"
 
 if command -v setsid >/dev/null 2>&1; then
@@ -206,31 +212,13 @@ fi
 APP_PID=$!
 APP_PGID="$(ps -o pgid= -p "$APP_PID" 2>/dev/null | tr -d ' ' || true)"
 
-# ---- Wait for the lifecycle verdict ------------------------------------------
-START=$SECONDS
-LINE=""
-KIND=""
-while :; do
-  LINE="$(grep -m1 -F 'Startup timings' "$APP_OUT" 2>/dev/null || true)"
-  [ -n "$LINE" ] && break
-  if ! kill -0 "$APP_PID" 2>/dev/null; then
-    sleep 1                                   # let a late flush land
-    LINE="$(grep -m1 -F 'Startup timings' "$APP_OUT" 2>/dev/null || true)"
-    [ -n "$LINE" ] && break
-    wait "$APP_PID" 2>/dev/null; APP_RC=$?
-    KIND="exited"; break
-  fi
-  if [ $((SECONDS - START)) -ge "$TIMEOUT" ]; then KIND="timeout"; break; fi
-  sleep 1
-done
-ELAPSED=$((SECONDS - START))
-
 diagnostics() {
   log "--- diagnostics (asserted source: launcher stdout+stderr, $APP_OUT) ---"
   if kill -0 "$APP_PID" 2>/dev/null; then
     log "app process: still running"
   else
-    log "app process: gone (exit status: ${APP_RC:-unknown})"
+    wait "$APP_PID" 2>/dev/null; APP_RC=$?
+    log "app process: gone (exit status: $APP_RC)"
   fi
   log "captured output: $(wc -c <"$APP_OUT" 2>/dev/null || echo 0) bytes"
   log "--- last 40 lines of captured output ---"
@@ -245,24 +233,10 @@ diagnostics() {
   tail -n 20 "$XVFB_LOG" >&2 2>/dev/null || true
 }
 
-if [ -n "$LINE" ]; then
-  log "lifecycle line after ${ELAPSED}s:"
-  printf '%s\n' "$LINE" >&2
-  if printf '%s\n' "$LINE" | grep -qF '"outcome":"ready"' \
-     && printf '%s\n' "$LINE" | grep -qF '"failed_count":0'; then
-    log "PASS: startup reached a clean ready state in ${ELAPSED}s"
-    exit 0
-  fi
-  log "FAIL: startup did not reach a clean ready state"
-  log "      (need both \"outcome\":\"ready\" and \"failed_count\":0 on that line)"
-  diagnostics
-  exit 1
+# ---- Wait for the lifecycle verdict ------------------------------------------
+if smoke_wait_ready "$APP_PID" "$APP_OUT" "$TIMEOUT"; then
+  log "PASS: clean ready state and app still running after 5s"
+  exit 0
 fi
-
-case "$KIND" in
-  exited)  log "FAIL: the app process exited before printing a lifecycle line (after ${ELAPSED}s)" ;;
-  timeout) log "FAIL: no lifecycle line within ${TIMEOUT}s while the process kept running" ;;
-  *)       log "FAIL: no lifecycle line" ;;
-esac
 diagnostics
 exit 1
