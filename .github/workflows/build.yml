@@ -77,8 +77,13 @@ jobs:
     needs: test
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # This job executes upstream code. Only the release job publishes packages.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with: { node-version: '24' }
       - uses: actions/setup-go@v5
@@ -135,8 +140,7 @@ jobs:
           DMG_URL: ${{ steps.dmg.outputs.url }}
         run: ./packaging/build.sh
 
-      # The offline suite asserts on files; this proves the payload starts. A
-      # failure here fails the job, so `release` (needs: build) never runs.
+      # Exercise the packaged addons and GUI before allowing an upload.
       - name: Launch smoke test
         run: ./tests/smoke-launch.sh build/payload
 
