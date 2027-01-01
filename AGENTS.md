@@ -40,8 +40,14 @@ PRODUCT_VERSION=3.0.43 ARCH=x64 DMG="MiniMax Code-3.0.43.dmg" ./packaging/build.
 fixture DMG/asar/Electron), covering the destructive boundaries, the staged
 publish, download validation, the native strip/sweep/install stages, the
 degradation bookkeeping, the required patches and repo cleanliness. CI runs it
-before every packaging build. There is no linter; end-to-end verification still
-means installing the produced package and launching the app.
+before every packaging build. `tests/smoke-launch.sh <payload-dir>` runs an
+in-memory SQLite query and loads node-pty and keyring with the staged Electron.
+It launches the app under Xvfb with an isolated `HOME`/`XDG_*` tree, requires
+a complete, healthy `[Lifecycle] Startup timings` JSON record and watches the
+main process for another five seconds. The offline suite exercises these
+checks in `tests/lib_smoke.sh` using fixtures. The full launch needs Node.js,
+`timeout`, `Xvfb` and the app's runtime libraries. End-to-end verification
+still means installing the produced package and launching the app.
 
 ## CI
 
@@ -53,6 +59,8 @@ means installing the produced package and launching the app.
   the source of truth for "what has been packaged".
 - **test** (every event): runs `bash tests/run.sh`; the `build` job
   `needs: test`, so a red suite blocks packaging.
+- **build** (`workflow_dispatch` only) runs `tests/smoke-launch.sh build/payload`
+  after packaging. A failure blocks artifact upload and the `release` job.
 - **workflow_dispatch**: builds one arch for one version (`version` + `arch` +
   optional `dmg_url`), uploads to a `minimax-code-v<version>` release.
 - **keepalive.yml**: weekly no-op commit so GitHub does not disable the cron.

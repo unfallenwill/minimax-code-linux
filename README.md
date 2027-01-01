@@ -113,6 +113,29 @@ Regression tests for the destructive boundaries above. They run fully offline
 failure and old-output preservation of the real scripts. See the header of
 [`tests/run.sh`](tests/run.sh) for the covered scenarios.
 
+## Launch smoke test
+
+```bash
+./tests/smoke-launch.sh build/payload    # or any install.sh output directory
+```
+
+CI runs [the launch test](tests/smoke-launch.sh) after packaging and before
+uploading artifacts. It requires Node.js, `timeout`, `Xvfb` and the app's
+runtime libraries. It uses a temporary home and private display.
+
+1. The bundled Electron opens an in-memory database with `better-sqlite3`,
+   runs a query and loads `node-pty` and `@napi-rs/keyring`. This catches
+   native failures that a signed-out launch can miss.
+2. The test launches the app and parses its first complete
+   `[Lifecycle] Startup timings` JSON record. It requires `outcome` to be
+   `ready`, `failed_count` to be zero and `blocked_count` to be zero when
+   present. Unrelated messages, including D-Bus and GPU warnings, are ignored.
+3. The main process must stay alive for five more seconds.
+
+`SMOKE_TIMEOUT` sets the wait for the lifecycle record (180 seconds by
+default). The native check has its own 30-second timeout. Use `SMOKE_DISPLAY`
+to select the virtual display or `SMOKE_KEEP=1` to retain the logs.
+
 ## How it works (conversion pipeline)
 
 1. **Extract** the macOS `.dmg` with `7z` (reads the UDIF/HFS+ format).
